@@ -46,3 +46,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wlcast-transport = { git = "https://github.com/wlcast/wlcast.git", branch = "main" }
+openh264 = "0.9"
+x11rb = "0.13"
