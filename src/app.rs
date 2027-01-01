@@ -1404,6 +1404,26 @@ impl SeamApp {
                         x: 0,
                         y: 0,
                     });
+                    // If a local toplevel is currently hidden or minimized on the host OS,
+                    // restore it immediately (Wayland apps have no direct way to unminimize
+                    // a remote client window when Activate(0, 0) fires). Leave already-visible
+                    // windows untouched so apps that toggle-hide on tray click still work.
+                    let to_restore: Vec<u32> = self
+                        .meta_by_remote
+                        .values()
+                        .filter(|m| !is_transient_kind(m.kind))
+                        .map(|m| m.win_id)
+                        .filter(|wid| {
+                            self.hidden_windows.contains(wid)
+                                || self
+                                    .windows_by_remote
+                                    .get(wid)
+                                    .is_some_and(|w| w.is_minimized() == Some(true))
+                        })
+                        .collect();
+                    for wid in to_restore {
+                        self.bring_window_to_front(wid);
+                    }
                 }
                 TrayCommand::RemoteTrayMenuClick { id, item_id } => {
                     tracing::info!(
@@ -1577,7 +1597,7 @@ impl ApplicationHandler for SeamApp {
 
     fn window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        _event_loop: &ActiveEventLoop,
         window_id: WindowId,
         event: WindowEvent,
     ) {
@@ -1586,27 +1606,13 @@ impl ApplicationHandler for SeamApp {
         };
         match event {
             WindowEvent::CloseRequested => {
-                self.conn.send(C2S::WindowClose { win_id: remote_id });
-                self.hidden_windows.remove(&remote_id);
-                let was_toplevel = self
-                    .meta_by_remote
-                    .remove(&remote_id)
-                    .is_some_and(|m| !is_transient_kind(m.kind));
-                if let Some(win) = self.windows_by_remote.remove(&remote_id) {
-                    self.remote_by_winit.remove(&win.id());
-                    self.renderer.remove_window(remote_id);
-                }
-                if was_toplevel {
-                    self.mark_manager_menu_dirty();
-                }
-                if self.should_auto_exit_when_empty()
-                    && self.windows_by_remote.is_empty()
-                    && !self.has_local_tray_icons()
-                {
-                    event_loop.exit();
-                } else {
-                    self.update_empty_exit_deadline();
-                }
+                // Forward close to the remote app and wait for S2C::WindowDestroy
+                // to tear down the local window (matching ManagerMenuAction::CloseApp
+                // and standard X11/Wayland WM semantics). Optimistically destroying the
+                // local winit window here permanently loses windows for apps that
+                // intercept close (save prompts, close-to-tray keeping the surface alive).
+                self.conn
+                    .send_reliable(C2S::WindowClose { win_id: remote_id });
             }
             WindowEvent::Resized(size) => {
                 self.renderer.resize_window(remote_id, size.width, size.height);
