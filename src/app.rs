@@ -1931,10 +1931,13 @@ fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
              $n.Visible = $true; \
              $n.ShowBalloonTip(5000, $env:WLCAST_NOTIFY_TITLE, $env:WLCAST_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info); \
              Start-Sleep -Seconds 6; $n.Dispose()";
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
             .env("WLCAST_NOTIFY_TITLE", clean(&title))
             .env("WLCAST_NOTIFY_BODY", clean(body))
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
