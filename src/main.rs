@@ -1,12 +1,83 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
+use std::process::ExitCode;
 
 use wlcast_cli::app::{run_gui, ClientUiConfig, ConnectConfig, ConnectTarget};
-use wlcast_core::decoder::DecoderKind;
+use wlcast_cli::config::{
+    default_config_path, format_profiles_list, load_config, parse_cli_args, resolve_options,
+    save_config, usage_text,
+};
 use wlcast_core::webrtc::{ConnectOptions, TlsClientConfig};
 use wlcast_core::{is_iroh_target, IrohRelayConfig};
 
-fn main() {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("wlcast: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let cli = parse_cli_args(std::env::args().skip(1))?;
+
+    if cli.show_help {
+        print!("{}", usage_text());
+        return Ok(());
+    }
+    if cli.show_version {
+        println!("wlcast {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    let cfg_path = cli.config_path.clone().or_else(default_config_path);
+    let mut cfg_file = match cfg_path.as_deref() {
+        Some(p) => load_config(p)?,
+        None => Default::default(),
+    };
+
+    if cli.list_profiles {
+        let display_path = cfg_path
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("config.toml"));
+        print!("{}", format_profiles_list(&cfg_file, display_path));
+        return Ok(());
+    }
+
+    let env_token = std::env::var("WLCAST_TOKEN")
+        .or_else(|_| std::env::var("SEAM_TOKEN"))
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    let mut env_remote_url_domains = Vec::new();
+    if let Ok(domains) = std::env::var("WLCAST_REMOTE_URL_DOMAINS")
+        .or_else(|_| std::env::var("SEAM_REMOTE_URL_DOMAINS"))
+    {
+        for d in domains.split(',') {
+            let d = d.trim();
+            if !d.is_empty() {
+                env_remote_url_domains.push(d.to_string());
+            }
+        }
+    }
+
+    let resolved = resolve_options(&cli, &cfg_file, env_token, env_remote_url_domains)?;
+
+    if let Some(profile_name) = cli.save_profile.as_deref() {
+        let path = cfg_path
+            .as_deref()
+            .ok_or_else(|| "cannot determine config directory to save profile".to_string())?;
+        cfg_file
+            .profiles
+            .insert(profile_name.to_string(), resolved.to_profile());
+        if cfg_file.default_profile.is_none() {
+            cfg_file.default_profile = Some(profile_name.to_string());
+        }
+        save_config(path, &cfg_file)?;
+        eprintln!("Saved profile '{profile_name}' to {}", path.display());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -16,151 +87,66 @@ fn main() {
 
     str0m::crypto::from_feature_flags().install_process_default();
 
-    let mut server_arg = "127.0.0.1:9000".to_string();
-    let mut local_ip: Option<IpAddr> = None;
-    let mut auth_token: Option<String> = std::env::var("WLCAST_TOKEN")
-        .or_else(|_| std::env::var("SEAM_TOKEN"))
-        .ok()
-        .filter(|s| !s.is_empty());
-    let mut force_software = false;
-    let mut use_tls = false;
-    let mut tls_ca: Option<PathBuf> = None;
-    let mut tls_insecure = false;
-    let mut mic_enabled = false;
-    let mut decoder = DecoderKind::Auto;
-    let mut exit_when_empty = false;
-    let mut local_url_open = true;
-    let mut remote_url_domains: Vec<String> = Vec::new();
-    let mut iroh_relays: Vec<String> = Vec::new();
-    if let Ok(domains) = std::env::var("WLCAST_REMOTE_URL_DOMAINS")
-        .or_else(|_| std::env::var("SEAM_REMOTE_URL_DOMAINS"))
-    {
-        for d in domains.split(',') {
-            let d = d.trim();
-            if !d.is_empty() {
-                remote_url_domains.push(d.to_string());
-            }
-        }
-    }
-
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--server" => {
-                if let Some(v) = args.next() {
-                    server_arg = v;
-                }
-            }
-            "--local-ip" => {
-                if let Some(v) = args.next() {
-                    local_ip = Some(v.parse().expect("invalid --local-ip"));
-                }
-            }
-            "--token" => {
-                if let Some(v) = args.next() {
-                    if !v.is_empty() {
-                        auth_token = Some(v);
-                    }
-                }
-            }
-            "--tls" => use_tls = true,
-            "--tls-ca" => {
-                if let Some(v) = args.next() {
-                    use_tls = true;
-                    tls_ca = Some(PathBuf::from(v));
-                }
-            }
-            "--tls-insecure" => {
-                use_tls = true;
-                tls_insecure = true;
-            }
-            "--mic" => mic_enabled = true,
-            "--software" => force_software = true,
-            "--decoder" => {
-                if let Some(v) = args.next() {
-                    decoder = v.parse().expect("invalid --decoder");
-                }
-            }
-            "--exit-when-empty" => exit_when_empty = true,
-            "--no-local-url-open" => local_url_open = false,
-            "--remote-url-domain" => {
-                if let Some(v) = args.next() {
-                    for part in v.split(',') {
-                        let p = part.trim();
-                        if !p.is_empty() {
-                            remote_url_domains.push(p.to_string());
-                        }
-                    }
-                }
-            }
-            "--iroh-relay" => {
-                if let Some(v) = args.next() {
-                    for part in v.split(',') {
-                        let p = part.trim();
-                        if !p.is_empty() {
-                            iroh_relays.push(p.to_string());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let connect_cfg = if is_iroh_target(&server_arg) {
-        let relay = if iroh_relays.len() == 1 && iroh_relays[0].eq_ignore_ascii_case("disabled") {
+    let connect_cfg = if is_iroh_target(&resolved.server) {
+        let relay = if resolved.iroh_relays.len() == 1
+            && resolved.iroh_relays[0].eq_ignore_ascii_case("disabled")
+        {
             IrohRelayConfig::Disabled
-        } else if !iroh_relays.is_empty() {
-            IrohRelayConfig::Custom(iroh_relays)
+        } else if !resolved.iroh_relays.is_empty() {
+            IrohRelayConfig::Custom(resolved.iroh_relays.clone())
         } else {
             IrohRelayConfig::Default
         };
         let options = ConnectOptions {
-            auth_token,
+            auth_token: resolved.auth_token,
             tls: None,
-            mic_enabled,
-            decoder,
+            mic_enabled: resolved.mic_enabled,
+            decoder: resolved.decoder,
             ..ConnectOptions::default()
         };
         tracing::info!(
-            "wlcast {} connecting over iroh QUIC (mic={}) ...",
+            "wlcast {} connecting over iroh QUIC (mic={} cmd_as_ctrl={}) ...",
             env!("CARGO_PKG_VERSION"),
-            mic_enabled
+            resolved.mic_enabled,
+            resolved.swap_super_ctrl
         );
         ConnectConfig {
             target: ConnectTarget::Iroh {
-                ticket: server_arg,
+                ticket: resolved.server,
                 relay,
             },
             options,
         }
     } else {
-        let (server, server_name, url_tls) = parse_server_arg(&server_arg);
-        let tls_enabled = use_tls || url_tls;
+        let (server, server_name, url_tls) = parse_server_arg(&resolved.server)?;
+        let tls_enabled = resolved.use_tls || url_tls;
         let tls = if tls_enabled {
             Some(TlsClientConfig {
                 server_name,
-                ca_cert_path: tls_ca,
-                insecure_skip_verify: tls_insecure,
+                ca_cert_path: resolved.tls_ca,
+                insecure_skip_verify: resolved.tls_insecure,
             })
         } else {
             None
         };
 
         let options = ConnectOptions {
-            auth_token,
+            auth_token: resolved.auth_token,
             tls,
-            mic_enabled,
-            decoder,
+            mic_enabled: resolved.mic_enabled,
+            decoder: resolved.decoder,
             ..ConnectOptions::default()
         };
 
-        let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
+        let local_ip = resolved
+            .local_ip
+            .unwrap_or_else(|| detect_outbound_ip(server));
         tracing::info!(
-            "wlcast {} connecting to wlcast-server at {server} from local IP {local_ip} (tls={} mic={}) ...",
+            "wlcast {} connecting to wlcast-server at {server} from local IP {local_ip} (tls={} mic={} cmd_as_ctrl={}) ...",
             env!("CARGO_PKG_VERSION"),
             tls_enabled,
-            mic_enabled
+            resolved.mic_enabled,
+            resolved.swap_super_ctrl
         );
         ConnectConfig {
             target: ConnectTarget::WebRtc { server, local_ip },
@@ -168,16 +154,19 @@ fn main() {
         }
     };
 
-    let conn = connect_cfg.connect().expect("connection failed");
+    let conn = connect_cfg
+        .connect()
+        .map_err(|e| format!("connection failed: {e}"))?;
     let ui_cfg = ClientUiConfig {
-        exit_when_empty,
-        local_url_open,
-        remote_url_domains,
+        exit_when_empty: resolved.exit_when_empty,
+        local_url_open: resolved.local_url_open,
+        remote_url_domains: resolved.remote_url_domains,
+        swap_super_ctrl: resolved.swap_super_ctrl,
     };
-    run_gui(conn, connect_cfg, ui_cfg, force_software).expect("GUI exited with error");
+    run_gui(conn, connect_cfg, ui_cfg, resolved.force_software)
 }
 
-fn parse_server_arg(raw: &str) -> (SocketAddr, String, bool) {
+fn parse_server_arg(raw: &str) -> Result<(SocketAddr, String, bool), String> {
     let (url_tls, rest) = if let Some(s) = raw.strip_prefix("https://") {
         (true, s)
     } else if let Some(s) = raw.strip_prefix("http://") {
@@ -207,10 +196,9 @@ fn parse_server_arg(raw: &str) -> (SocketAddr, String, bool) {
                 .to_socket_addrs()
                 .ok()
                 .and_then(|mut it| it.next())
-                .ok_or_else(|| format!("invalid --server '{raw}'"))
-        })
-        .expect("invalid --server host:port");
-    (addr, host, url_tls)
+                .ok_or_else(|| format!("invalid server address '{raw}' (expected host:port)"))
+        })?;
+    Ok((addr, host, url_tls))
 }
 
 fn detect_outbound_ip(target: SocketAddr) -> IpAddr {

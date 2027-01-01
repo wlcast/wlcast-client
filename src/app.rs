@@ -23,7 +23,7 @@ use winit::window::{
 use wlcast_core::webrtc::{ClientConnection, ClientEvent, ConnectOptions};
 use wlcast_core::IrohRelayConfig;
 
-use crate::keymap::winit_keycode_to_evdev;
+use crate::keymap::winit_keycode_to_evdev_mapped;
 use crate::renderer::{create_renderer, Renderer};
 
 #[derive(Debug, Clone)]
@@ -79,6 +79,9 @@ pub struct ClientUiConfig {
     pub local_url_open: bool,
     /// Additional host/domain rules (`exact.host`, `*.suffix`, `.suffix`) that stay in the remote browser.
     pub remote_url_domains: Vec<String>,
+    /// Swap Super (Cmd) and Control keys when forwarding keyboard input to Linux.
+    /// Defaults to `true` on macOS so `Cmd+C/V/A/Z/...` work natively in remote Linux apps.
+    pub swap_super_ctrl: bool,
 }
 
 impl Default for ClientUiConfig {
@@ -87,6 +90,7 @@ impl Default for ClientUiConfig {
             exit_when_empty: false,
             local_url_open: true,
             remote_url_domains: Vec::new(),
+            swap_super_ctrl: cfg!(target_os = "macos"),
         }
     }
 }
@@ -1976,7 +1980,9 @@ impl ApplicationHandler for SeamApp {
                         }
                         _ => {}
                     }
-                    if let Some(evdev) = winit_keycode_to_evdev(code) {
+                    if let Some(evdev) =
+                        winit_keycode_to_evdev_mapped(code, self.ui_cfg.swap_super_ctrl)
+                    {
                         self.conn.send(C2S::KeyEvent {
                             keycode: evdev,
                             pressed: event.state == ElementState::Pressed,
