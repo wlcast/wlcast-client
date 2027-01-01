@@ -26,7 +26,7 @@ pub struct ManagerMenuState {
 }
 
 /// Action triggered by clicking an item in the wlcast Session Manager tray menu.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagerMenuAction {
     ToggleAppVisible(Vec<u32>),
     BringAppFront(Vec<u32>),
@@ -43,9 +43,11 @@ pub enum ManagerMenuAction {
 }
 
 /// Unified tray event drained by the `winit` main loop.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     ActivateRemoteTray(String),
+    ToggleRemoteTrayVisible(String),
+    CloseRemoteTrayApp(String),
     ManagerAction(ManagerMenuAction),
 }
 
@@ -150,6 +152,8 @@ mod imp {
     pub struct PlatformTray {
         remote_icons: HashMap<String, tray_icon::TrayIcon>,
         remote_id_by_icon_id: HashMap<tray_icon::TrayIconId, String>,
+        remote_menu_actions: HashMap<tray_icon::menu::MenuId, TrayCommand>,
+        remote_menu_ids: HashMap<String, Vec<tray_icon::menu::MenuId>>,
         manager_tray: Option<tray_icon::TrayIcon>,
         manager_attempted: bool,
         manager_menu_actions: HashMap<tray_icon::menu::MenuId, ManagerMenuAction>,
@@ -160,6 +164,8 @@ mod imp {
             Self {
                 remote_icons: HashMap::new(),
                 remote_id_by_icon_id: HashMap::new(),
+                remote_menu_actions: HashMap::new(),
+                remote_menu_ids: HashMap::new(),
                 manager_tray: None,
                 manager_attempted: false,
                 manager_menu_actions: HashMap::new(),
@@ -230,6 +236,13 @@ mod imp {
             icon_h: u16,
             icon_rgba: Vec<u8>,
         ) {
+            let label = if !title.is_empty() {
+                title.clone()
+            } else if !tooltip.is_empty() {
+                tooltip.clone()
+            } else {
+                id.clone()
+            };
             let tip = if !tooltip.is_empty() { tooltip } else { title };
             let Ok(icon) = tray_icon::Icon::from_rgba(icon_rgba, icon_w as u32, icon_h as u32)
             else {
@@ -240,13 +253,22 @@ mod imp {
                 let _ = existing.set_tooltip(Some(tip));
                 return;
             }
+            let (menu, menu_actions) = build_remote_tray_menu(&id, &label);
             match tray_icon::TrayIconBuilder::new()
                 .with_icon(icon)
                 .with_tooltip(tip)
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
                 .build()
             {
                 Ok(tray) => {
                     tracing::info!("system tray icon created for remote SNI '{id}'");
+                    let mut ids = Vec::with_capacity(menu_actions.len());
+                    for (mid, cmd) in menu_actions {
+                        ids.push(mid.clone());
+                        self.remote_menu_actions.insert(mid, cmd);
+                    }
+                    self.remote_menu_ids.insert(id.clone(), ids);
                     self.remote_id_by_icon_id
                         .insert(tray.id().clone(), id.clone());
                     self.remote_icons.insert(id, tray);
@@ -259,11 +281,18 @@ mod imp {
             if let Some(tray) = self.remote_icons.remove(id) {
                 self.remote_id_by_icon_id.remove(tray.id());
             }
+            if let Some(mids) = self.remote_menu_ids.remove(id) {
+                for mid in mids {
+                    self.remote_menu_actions.remove(&mid);
+                }
+            }
         }
 
         pub fn clear_remote_icons(&mut self) {
             self.remote_icons.clear();
             self.remote_id_by_icon_id.clear();
+            self.remote_menu_actions.clear();
+            self.remote_menu_ids.clear();
         }
 
         pub fn poll_commands(&mut self) -> Vec<TrayCommand> {
@@ -284,10 +313,50 @@ mod imp {
             while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                 if let Some(action) = self.manager_menu_actions.get(&ev.id).cloned() {
                     out.push(TrayCommand::ManagerAction(action));
+                } else if let Some(cmd) = self.remote_menu_actions.get(&ev.id).cloned() {
+                    out.push(cmd);
                 }
             }
             out
         }
+    }
+
+    fn build_remote_tray_menu(
+        id: &str,
+        label: &str,
+    ) -> (
+        tray_icon::menu::Menu,
+        Vec<(tray_icon::menu::MenuId, TrayCommand)>,
+    ) {
+        use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+        let menu = Menu::new();
+        let mut actions = Vec::new();
+
+        let show_item = MenuItem::new(format!("Show / Activate {label}"), true, None);
+        actions.push((
+            show_item.id().clone(),
+            TrayCommand::ActivateRemoteTray(id.to_string()),
+        ));
+        let _ = menu.append(&show_item);
+
+        let toggle_item = MenuItem::new("Show / Hide Windows", true, None);
+        actions.push((
+            toggle_item.id().clone(),
+            TrayCommand::ToggleRemoteTrayVisible(id.to_string()),
+        ));
+        let _ = menu.append(&toggle_item);
+
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        let close_item = MenuItem::new("Close Windows", true, None);
+        actions.push((
+            close_item.id().clone(),
+            TrayCommand::CloseRemoteTrayApp(id.to_string()),
+        ));
+        let _ = menu.append(&close_item);
+
+        (menu, actions)
     }
 
     fn build_tray_icon_menu(
@@ -653,15 +722,36 @@ mod imp {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            vec![MenuItem::Standard(StandardItem {
-                label: format!("Activate {}", self.title),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this
-                        .tx
-                        .send(TrayCommand::ActivateRemoteTray(this.remote_id.clone()));
+            vec![
+                MenuItem::Standard(StandardItem {
+                    label: format!("Show / Activate {}", self.title),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this
+                            .tx
+                            .send(TrayCommand::ActivateRemoteTray(this.remote_id.clone()));
+                    }),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            })]
+                MenuItem::Standard(StandardItem {
+                    label: "Show / Hide Windows".into(),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this.tx.send(TrayCommand::ToggleRemoteTrayVisible(
+                            this.remote_id.clone(),
+                        ));
+                    }),
+                    ..Default::default()
+                }),
+                MenuItem::Separator,
+                MenuItem::Standard(StandardItem {
+                    label: "Close Windows".into(),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this
+                            .tx
+                            .send(TrayCommand::CloseRemoteTrayApp(this.remote_id.clone()));
+                    }),
+                    ..Default::default()
+                }),
+            ]
         }
     }
 

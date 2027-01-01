@@ -886,12 +886,65 @@ impl SeamApp {
         } else {
             Size::Logical(LogicalSize::new(logical_w as f64, logical_h as f64))
         };
-        let pos: Position = if let Some(pid) = meta.parent_id {
-            self.compute_popup_position(pid, meta.rel_x, meta.rel_y)
-        } else if native_px {
-            Position::Physical(PhysicalPosition::new(meta.rel_x, meta.rel_y))
+        let pos: Option<Position> = if let Some(pid) = meta.parent_id {
+            Some(self.compute_popup_position(pid, meta.rel_x, meta.rel_y))
+        } else if meta.rel_x != 0 || meta.rel_y != 0 {
+            if native_px {
+                Some(Position::Physical(PhysicalPosition::new(
+                    meta.rel_x, meta.rel_y,
+                )))
+            } else {
+                Some(Position::Logical(LogicalPosition::new(
+                    meta.rel_x as f64,
+                    meta.rel_y as f64,
+                )))
+            }
         } else {
-            Position::Logical(LogicalPosition::new(meta.rel_x as f64, meta.rel_y as f64))
+            // Wayland toplevels have no global desktop coordinates and report `(0, 0)`.
+            // Explicitly center + cascade on the active/primary monitor so windows (especially
+            // borderless `WS_POPUP` windows on Windows, which ignore `CW_USEDEFAULT`) do not
+            // pile up at the top-left corner `(0, 0)`.
+            let target_mon = self
+                .windows_by_remote
+                .values()
+                .find(|w| w.has_focus())
+                .and_then(|w| w.current_monitor())
+                .or_else(|| {
+                    self.windows_by_remote
+                        .values()
+                        .find_map(|w| w.current_monitor())
+                })
+                .or_else(|| event_loop.primary_monitor())
+                .or_else(|| event_loop.available_monitors().next());
+            target_mon.map(|mon| {
+                let mon_scale = mon.scale_factor();
+                let mon_pos = mon.position();
+                let mon_size = mon.size();
+                let (win_phys_w, win_phys_h) = if native_px {
+                    (meta.w.max(1) as u32, meta.h.max(1) as u32)
+                } else {
+                    (
+                        (logical_w as f64 * mon_scale).round().max(1.0) as u32,
+                        (logical_h as f64 * mon_scale).round().max(1.0) as u32,
+                    )
+                };
+                let existing_toplevels = self
+                    .meta_by_remote
+                    .values()
+                    .filter(|m| !is_transient_kind(m.kind))
+                    .count();
+                let (x, y) = compute_centered_toplevel_position(
+                    mon_pos.x,
+                    mon_pos.y,
+                    mon_size.width,
+                    mon_size.height,
+                    win_phys_w,
+                    win_phys_h,
+                    mon_scale,
+                    existing_toplevels,
+                );
+                Position::Physical(PhysicalPosition::new(x, y))
+            })
         };
         let start_hidden = if is_transient_overlay {
             meta.parent_id
@@ -902,8 +955,10 @@ impl SeamApp {
         let mut attrs = WindowAttributes::default()
             .with_title(meta.title.clone())
             .with_inner_size(initial_size)
-            .with_position(pos)
             .with_visible(!start_hidden);
+        if let Some(pos) = pos {
+            attrs = attrs.with_position(pos);
+        }
         if !is_transient_overlay {
             if let Some((iw, ih, rgba)) = self.window_icons.get(&meta.win_id) {
                 if let Ok(icon) =
@@ -1248,25 +1303,60 @@ impl SeamApp {
         self.manager_menu_dirty = false;
     }
 
+    fn matching_remote_tray_windows(&self, remote_tray_id: &str) -> Vec<u32> {
+        let needle = remote_tray_id.to_ascii_lowercase();
+        let mut matched: Vec<u32> = self
+            .meta_by_remote
+            .iter()
+            .filter(|(_, m)| m.kind == WindowKind::Toplevel)
+            .filter(|(_, m)| {
+                let app = m.app_id.to_ascii_lowercase();
+                let title = m.title.to_ascii_lowercase();
+                !needle.is_empty()
+                    && ((!app.is_empty() && (needle.contains(&app) || app.contains(&needle)))
+                        || (!title.is_empty()
+                            && (needle.contains(&title) || title.contains(&needle))))
+            })
+            .map(|(&wid, _)| wid)
+            .collect();
+        if matched.is_empty() {
+            matched = self
+                .meta_by_remote
+                .iter()
+                .filter(|(_, m)| m.kind == WindowKind::Toplevel)
+                .map(|(&wid, _)| wid)
+                .collect();
+        }
+        matched.sort_unstable();
+        matched
+    }
+
     fn poll_tray_commands(&mut self, event_loop: &ActiveEventLoop) {
         for cmd in self.tray.poll_commands() {
             match cmd {
                 TrayCommand::ActivateRemoteTray(remote_tray_id) => {
-                    tracing::info!("tray left-click -> C2S::TrayActivate '{remote_tray_id}'");
+                    tracing::info!("tray activate -> C2S::TrayActivate '{remote_tray_id}'");
+                    let win_ids = self.matching_remote_tray_windows(&remote_tray_id);
                     self.conn.send_reliable(C2S::TrayActivate {
                         id: remote_tray_id,
                         x: 0,
                         y: 0,
                     });
-                    if let Some((&win_id, _)) = self
-                        .meta_by_remote
-                        .iter()
-                        .find(|(_, m)| m.kind == WindowKind::Toplevel)
-                    {
-                        if let Some(win) = self.windows_by_remote.get(&win_id) {
-                            win.set_minimized(false);
-                            win.focus_window();
-                        }
+                    for wid in win_ids {
+                        self.bring_window_to_front(wid);
+                    }
+                }
+                TrayCommand::ToggleRemoteTrayVisible(remote_tray_id) => {
+                    let win_ids = self.matching_remote_tray_windows(&remote_tray_id);
+                    let any_visible = win_ids.iter().any(|id| !self.hidden_windows.contains(id));
+                    for wid in win_ids {
+                        self.set_window_hidden(wid, any_visible);
+                    }
+                }
+                TrayCommand::CloseRemoteTrayApp(remote_tray_id) => {
+                    let win_ids = self.matching_remote_tray_windows(&remote_tray_id);
+                    for wid in win_ids {
+                        self.conn.send_reliable(C2S::WindowClose { win_id: wid });
                     }
                 }
                 TrayCommand::ManagerAction(action) => match action {
@@ -1916,32 +2006,129 @@ fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     Some((w, h, rgba))
 }
 
+/// Compute a centered (with gentle cascade) initial physical position on a monitor
+/// for a toplevel window that did not provide explicit desktop coordinates (`(0, 0)`).
+fn compute_centered_toplevel_position(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    win_w: u32,
+    win_h: u32,
+    mon_scale: f64,
+    existing_toplevels: usize,
+) -> (i32, i32) {
+    let mw = mon_w as i64;
+    let mh = mon_h as i64;
+    let ww = win_w as i64;
+    let wh = win_h as i64;
+    let base_x = mon_x as i64 + ((mw - ww) / 2).max(0);
+    let base_y = mon_y as i64 + ((mh - wh) / 2).max(0);
+    let step = (32.0 * mon_scale.max(0.5)).round() as i64;
+    let cascade = (existing_toplevels % 6) as i64 * step;
+    let max_x = (mon_x as i64 + mw - ww).max(mon_x as i64);
+    let max_y = (mon_y as i64 + mh - wh).max(mon_y as i64);
+    let x = (base_x + cascade).clamp(mon_x as i64, max_x) as i32;
+    let y = (base_y + cascade).clamp(mon_y as i64, max_y) as i32;
+    (x, y)
+}
+
+/// Encode `text` into a NUL-terminated fixed-size UTF-16 buffer without splitting
+/// surrogate pairs.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
+    dst.fill(0);
+    if N <= 1 {
+        return;
+    }
+    let mut pos = 0;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if pos + len >= N {
+            break;
+        }
+        ch.encode_utf16(&mut dst[pos..pos + len]);
+        pos += len;
+    }
+}
+
 fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
     #[cfg(target_os = "windows")]
     {
-        let title = if app_name.is_empty() {
-            summary.to_string()
-        } else {
-            format!("{app_name} · {summary}")
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows::core::w;
+        use windows::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+            NOTIFYICONDATAW,
         };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, LoadIconW, HWND_MESSAGE, IDI_APPLICATION,
+            WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        static NEXT_NOTIFY_ID: AtomicU32 = AtomicU32::new(0x574C_0001);
+
         let clean = |s: &str| s.replace(['\r', '\n'], " ");
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
-             $n = New-Object System.Windows.Forms.NotifyIcon; \
-             $n.Icon = [System.Drawing.SystemIcons]::Information; \
-             $n.Visible = $true; \
-             $n.ShowBalloonTip(5000, $env:WLCAST_NOTIFY_TITLE, $env:WLCAST_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info); \
-             Start-Sleep -Seconds 6; $n.Dispose()";
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
-            .env("WLCAST_NOTIFY_TITLE", clean(&title))
-            .env("WLCAST_NOTIFY_BODY", clean(body))
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        let title = if app_name.is_empty() {
+            clean(summary)
+        } else if summary.is_empty() {
+            clean(app_name)
+        } else {
+            clean(&format!("{app_name} · {summary}"))
+        };
+        let mut msg = clean(body);
+        if msg.trim().is_empty() {
+            msg = if title.is_empty() {
+                "Notification".to_string()
+            } else {
+                title.clone()
+            };
+        }
+        let tip = if app_name.is_empty() {
+            "wlcast".to_string()
+        } else {
+            clean(app_name)
+        };
+        let uid = NEXT_NOTIFY_ID.fetch_add(1, Ordering::Relaxed);
+
+        // Display the notification natively via Win32 `Shell_NotifyIconW` instead of
+        // spawning `powershell.exe`, so Windows attributes the toast to `wlcast` rather
+        // than "Windows PowerShell 5.1".
+        std::thread::spawn(move || unsafe {
+            let Ok(hwnd) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("wlcast"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            ) else {
+                return;
+            };
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: uid,
+                uFlags: NIF_INFO | NIF_TIP | NIF_ICON,
+                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                dwInfoFlags: NIIF_INFO,
+                ..Default::default()
+            };
+            write_utf16_fixed(&mut nid.szTip, &tip);
+            write_utf16_fixed(&mut nid.szInfoTitle, &title);
+            write_utf16_fixed(&mut nid.szInfo, &msg);
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                std::thread::sleep(Duration::from_secs(6));
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            let _ = DestroyWindow(hwnd);
+        });
     }
     #[cfg(target_os = "macos")]
     {
@@ -2479,6 +2666,40 @@ mod tests {
         assert!(should_open_remotely("https://git.corp.internal/pr", &rules));
         assert!(should_open_remotely("https://sso.example.org/login", &rules));
         assert!(!should_open_remotely("https://github.com/stkevintan/seam", &rules));
+    }
+
+    #[test]
+    fn centered_toplevel_position_centers_and_cascades_within_monitor() {
+        // First window on a 2560x1440 monitor at (0, 0) with 1.5x scale: centered.
+        assert_eq!(
+            compute_centered_toplevel_position(0, 0, 2560, 1440, 630, 855, 1.5, 0),
+            (965, 292)
+        );
+        // Second window cascades by 32 * 1.5 = 48 px.
+        assert_eq!(
+            compute_centered_toplevel_position(0, 0, 2560, 1440, 630, 855, 1.5, 1),
+            (1013, 340)
+        );
+        // Secondary monitor with non-zero origin and window larger than monitor clamps to origin.
+        assert_eq!(
+            compute_centered_toplevel_position(1920, 100, 800, 600, 1000, 700, 1.0, 2),
+            (1920, 100)
+        );
+    }
+
+    #[test]
+    fn write_utf16_fixed_truncates_safely_without_splitting_surrogates() {
+        let mut buf = [0u16; 4];
+        // "A😀B" -> 'A' (1 unit) + '😀' (2 units) = 3 units + NUL fits in 4.
+        write_utf16_fixed(&mut buf, "A😀B");
+        assert_eq!(buf[3], 0);
+        assert_eq!(String::from_utf16(&buf[..3]).unwrap(), "A😀");
+
+        // "AB😀" -> 'A' + 'B' = 2 units; '😀' needs 2 units which would leave no room for NUL.
+        write_utf16_fixed(&mut buf, "AB😀");
+        assert_eq!(buf[2], 0);
+        assert_eq!(buf[3], 0);
+        assert_eq!(String::from_utf16(&buf[..2]).unwrap(), "AB");
     }
 }
 
