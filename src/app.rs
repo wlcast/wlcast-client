@@ -1924,19 +1924,45 @@ fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
         } else {
             format!("{app_name} · {summary}")
         };
-        let esc = |s: &str| s.replace('\'', "''").replace(['\r', '\n'], " ");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
+        let clean = |s: &str| s.replace(['\r', '\n'], " ");
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
              $n = New-Object System.Windows.Forms.NotifyIcon; \
              $n.Icon = [System.Drawing.SystemIcons]::Information; \
              $n.Visible = $true; \
-             $n.ShowBalloonTip(5000, '{}', '{}', [System.Windows.Forms.ToolTipIcon]::Info); \
-             Start-Sleep -Seconds 6; $n.Dispose()",
-            esc(&title),
-            esc(body)
-        );
+             $n.ShowBalloonTip(5000, $env:WLCAST_NOTIFY_TITLE, $env:WLCAST_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info); \
+             Start-Sleep -Seconds 6; $n.Dispose()";
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+            .env("WLCAST_NOTIFY_TITLE", clean(&title))
+            .env("WLCAST_NOTIFY_BODY", clean(body))
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let title = if app_name.is_empty() {
+            "wlcast"
+        } else {
+            app_name
+        };
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)",
+                "-e",
+                "end run",
+                "--",
+                body,
+                title,
+                summary,
+            ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1950,13 +1976,13 @@ fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
             format!("{app_name}: {summary}")
         };
         let _ = std::process::Command::new("notify-send")
-            .args([&title, body])
+            .args(["--", &title, body])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (app_name, summary, body);
     }

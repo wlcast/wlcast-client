@@ -31,7 +31,7 @@ jobs:
       - name: Build and test
         run: |
           cargo test
-          cargo build --bin wlcast
+          cargo build --bins
 
   windows:
     name: Windows (x86_64)
@@ -43,7 +43,7 @@ jobs:
       - name: Build and test
         run: |
           cargo test
-          cargo build --bin wlcast
+          cargo build --bins
 
   macos:
     name: macOS (arm64)
@@ -55,4 +55,7 @@ jobs:
       - name: Build and test
         run: |
           cargo test
-          cargo build --bin wlcast
+          cargo build --bins
+          bash packaging/macos/package-app.sh target/debug/wlcast target/app-bundle
+          test -f target/app-bundle/wlcast.app/Contents/Info.plist
+          test -x target/app-bundle/wlcast.app/Contents/MacOS/wlcast
