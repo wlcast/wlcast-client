@@ -131,19 +131,33 @@ pub fn load_config(path: &Path) -> Result<ConfigFile, String> {
 }
 
 pub fn save_config(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create config dir '{}': {e}", parent.display()))?;
     }
     let serialized = toml::to_string_pretty(cfg)
         .map_err(|e| format!("failed to serialize config: {e}"))?;
-    fs::write(path, serialized)
-        .map_err(|e| format!("failed to write config '{}': {e}", path.display()))?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("failed to open config '{}': {e}", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to set permissions on '{}': {e}", path.display()))?;
+        file.write_all(serialized.as_bytes())
+            .map_err(|e| format!("failed to write config '{}': {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, serialized)
+            .map_err(|e| format!("failed to write config '{}': {e}", path.display()))?;
     }
     Ok(())
 }
@@ -163,8 +177,9 @@ pub fn format_profiles_list(cfg: &ConfigFile, path: &Path) -> String {
             " "
         };
         let server = p.server.as_deref().unwrap_or("<unset>");
-        let display_server = if server.starts_with("wlcast-iroh:") && server.len() > 36 {
-            format!("{}…", &server[..36])
+        let display_server = if server.starts_with("wlcast-iroh:") && server.chars().count() > 36 {
+            let prefix: String = server.chars().take(36).collect();
+            format!("{prefix}…")
         } else {
             server.to_string()
         };
@@ -594,6 +609,12 @@ mod tests {
         );
 
         save_config(&path, &cfg).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let loaded = load_config(&path).unwrap();
         assert_eq!(loaded, cfg);
 
@@ -603,5 +624,29 @@ mod tests {
         assert!(!listed.contains("s3cr3t"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_profiles_list_truncates_multibyte_iroh_ticket_safely() {
+        let mut cfg = ConfigFile::default();
+        cfg.profiles.insert(
+            "utf8".into(),
+            ProfileConfig {
+                server: Some(format!("wlcast-iroh:{}", "中".repeat(40))),
+                ..Default::default()
+            },
+        );
+        let listed = format_profiles_list(&cfg, Path::new("config.toml"));
+        assert!(listed.contains("utf8: wlcast-iroh:"));
+        assert!(listed.contains('…'));
+    }
+
+    #[test]
+    fn save_config_handles_bare_filename_without_parent_dir() {
+        let bare = PathBuf::from(format!("wlcast-bare-test-{}.toml", std::process::id()));
+        let cfg = ConfigFile::default();
+        let res = save_config(&bare, &cfg);
+        let _ = fs::remove_file(&bare);
+        assert!(res.is_ok(), "save_config failed on bare filename: {res:?}");
     }
 }
