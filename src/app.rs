@@ -1003,6 +1003,10 @@ impl SeamApp {
         }
         match event_loop.create_window(attrs) {
             Ok(win) => {
+                #[cfg(target_os = "windows")]
+                if is_transient_overlay && !meta.accept_focus {
+                    set_window_no_activate(&win);
+                }
                 if !is_transient_overlay {
                     win.set_ime_allowed(true);
                     if let Some(l) = self.layouts.back() {
@@ -1892,10 +1896,22 @@ impl ApplicationHandler for SeamApp {
                     self.modifiers = ModifiersState::empty();
                     self.left_button_down.remove(&remote_id);
                 }
-                self.conn.send(C2S::WindowFocus {
-                    win_id: remote_id,
+                let focused_wins: HashSet<u32> = self
+                    .windows_by_remote
+                    .iter()
+                    .filter_map(|(&id, w)| w.has_focus().then_some(id))
+                    .collect();
+                if should_forward_window_focus(
+                    &self.meta_by_remote,
+                    &focused_wins,
+                    remote_id,
                     focused,
-                });
+                ) {
+                    self.conn.send(C2S::WindowFocus {
+                        win_id: remote_id,
+                        focused,
+                    });
+                }
             }
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled => {
@@ -2920,6 +2936,133 @@ mod tests {
             vec![10]
         );
     }
+
+    #[test]
+    fn popup_focus_events_do_not_blur_parent_or_forward_non_focusable_popup() {
+        let mut metas = HashMap::new();
+        metas.insert(1, test_meta(1, "微信", "wechat"));
+        metas.insert(
+            2,
+            WindowMeta {
+                win_id: 2,
+                kind: WindowKind::Popup,
+                parent_id: Some(1),
+                rel_x: 10,
+                rel_y: 20,
+                w: 256,
+                h: 380,
+                scale: 1.0,
+                title: String::new(),
+                app_id: "wayland-popup".into(),
+                accept_focus: false,
+                input_region: None,
+                decorated: false,
+            },
+        );
+        metas.insert(
+            3,
+            WindowMeta {
+                win_id: 3,
+                kind: WindowKind::Popup,
+                parent_id: Some(2),
+                rel_x: 20,
+                rel_y: 30,
+                w: 200,
+                h: 120,
+                scale: 1.0,
+                title: String::new(),
+                app_id: "wayland-popup".into(),
+                accept_focus: false,
+                input_region: None,
+                decorated: false,
+            },
+        );
+
+        // Non-focusable popup never forwards WindowFocus.
+        assert!(!should_forward_window_focus(&metas, &HashSet::from([2]), 2, true));
+        assert!(!should_forward_window_focus(&metas, &HashSet::new(), 2, false));
+
+        // Parent losing focus to its direct or nested popup must NOT forward blur.
+        assert!(!should_forward_window_focus(&metas, &HashSet::from([2]), 1, false));
+        assert!(!should_forward_window_focus(&metas, &HashSet::from([3]), 1, false));
+
+        // Parent losing focus to an external app (no child popup focused) DOES forward blur.
+        assert!(should_forward_window_focus(&metas, &HashSet::new(), 1, false));
+        assert!(should_forward_window_focus(&metas, &HashSet::from([1]), 1, true));
+    }
+}
+
+/// Adds `WS_EX_NOACTIVATE` to non-focusable transient popups/menus on Windows so
+/// clicking inside them delivers pointer input without stealing OS focus from the
+/// parent toplevel (which would otherwise emit `Focused(false)` and cause Wayland
+/// toolkits like Qt to dismiss the popup before the click is processed).
+#[cfg(target_os = "windows")]
+fn set_window_no_activate(win: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if let Ok(handle) = win.window_handle() {
+        if let RawWindowHandle::Win32(h) = handle.as_raw() {
+            let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let new_style = ex_style | (WS_EX_NOACTIVATE.0 as isize);
+                if new_style != ex_style {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+                }
+            }
+        }
+    }
+}
+
+/// Returns whether a local `WindowEvent::Focused` transition should be forwarded to the
+/// server as `C2S::WindowFocus`:
+/// - Non-focusable transient overlays (popups/menus/tooltips with `!accept_focus`) never
+///   take remote keyboard focus, so their local focus events are suppressed.
+/// - When a parent window loses local focus (`focused == false`) solely because one of its
+///   descendant transient popups gained local focus (e.g. on platforms without
+///   `WS_EX_NOACTIVATE`), suppress the blur so the remote toolkit does not dismiss the popup
+///   before the click is processed.
+fn should_forward_window_focus(
+    metas: &HashMap<u32, WindowMeta>,
+    focused_wins: &HashSet<u32>,
+    remote_id: u32,
+    focused: bool,
+) -> bool {
+    if let Some(meta) = metas.get(&remote_id) {
+        if is_transient_kind(meta.kind) && !meta.accept_focus {
+            return false;
+        }
+    }
+    if !focused {
+        let child_popup_focused = focused_wins.iter().any(|&fid| {
+            if fid == remote_id {
+                return false;
+            }
+            let Some(fmeta) = metas.get(&fid) else {
+                return false;
+            };
+            if !is_transient_kind(fmeta.kind) {
+                return false;
+            }
+            let mut cur = fmeta.parent_id;
+            for _ in 0..16 {
+                match cur {
+                    Some(pid) if pid == remote_id => return true,
+                    Some(pid) => cur = metas.get(&pid).and_then(|m| m.parent_id),
+                    None => break,
+                }
+            }
+            false
+        });
+        if child_popup_focused {
+            return false;
+        }
+    }
+    true
 }
 
 /// Computes which hidden/minimized non-transient local windows should be restored
