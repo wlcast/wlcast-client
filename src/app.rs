@@ -170,6 +170,11 @@ struct SeamApp {
     /// Debounced auto-exit deadline when both local windows and local tray icons reach zero.
     empty_exit_at: Option<Instant>,
     tray: PlatformTray,
+    /// Lightweight `(title, tooltip)` index of remote tray icons so clicking a desktop
+    /// notification can wake an app even when it is minimized to the system tray.
+    remote_tray_labels: HashMap<String, (String, String)>,
+    notif_click_tx: std::sync::mpsc::Sender<String>,
+    notif_click_rx: std::sync::mpsc::Receiver<String>,
     manager_menu_dirty: bool,
 }
 
@@ -205,6 +210,7 @@ impl SeamApp {
             }
         };
         let local_url_open = ui_cfg.local_url_open;
+        let (notif_click_tx, notif_click_rx) = std::sync::mpsc::channel();
         Self {
             conn,
             connect_cfg,
@@ -245,6 +251,9 @@ impl SeamApp {
             had_remote_surface: false,
             empty_exit_at: None,
             tray: PlatformTray::new(),
+            remote_tray_labels: HashMap::new(),
+            notif_click_tx,
+            notif_click_rx,
             manager_menu_dirty: true,
         }
     }
@@ -690,7 +699,12 @@ impl SeamApp {
                 body,
             } => {
                 tracing::info!("desktop notification [{app_name}] {summary}: {body}");
-                show_desktop_notification(&app_name, &summary, &body);
+                show_desktop_notification(
+                    &app_name,
+                    &summary,
+                    &body,
+                    self.notif_click_tx.clone(),
+                );
             }
             S2C::TrayUpdate {
                 id,
@@ -1216,6 +1230,7 @@ impl SeamApp {
         self.had_remote_surface = false;
         self.empty_exit_at = None;
         self.tray.clear_remote_icons();
+        self.remote_tray_labels.clear();
         self.disconnected = true;
         self.reconnect_attempt = 1;
         self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
@@ -1278,11 +1293,14 @@ impl SeamApp {
         icon_h: u16,
         icon_rgba: Vec<u8>,
     ) {
+        self.remote_tray_labels
+            .insert(id.clone(), (title.clone(), tooltip.clone()));
         self.tray
             .upsert_remote_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
     }
 
     fn remove_tray_icon(&mut self, id: &str) {
+        self.remote_tray_labels.remove(id);
         self.tray.remove_remote_icon(id);
     }
 
@@ -1304,6 +1322,76 @@ impl SeamApp {
         let state = self.manager_menu_state();
         self.tray.update_manager_menu(&state);
         self.manager_menu_dirty = false;
+    }
+
+    fn poll_notification_clicks(&mut self) {
+        while let Ok(app_name) = self.notif_click_rx.try_recv() {
+            tracing::info!("desktop notification clicked for app '{app_name}'");
+            let needle = app_name.trim().to_lowercase();
+            let mut matched_wins: Vec<u32> = self
+                .meta_by_remote
+                .values()
+                .filter(|m| m.kind == WindowKind::Toplevel)
+                .filter(|m| {
+                    if needle.is_empty() {
+                        return false;
+                    }
+                    let app = m.app_id.trim().to_lowercase();
+                    let title = m.title.trim().to_lowercase();
+                    (!app.is_empty() && (needle.contains(&app) || app.contains(&needle)))
+                        || (!title.is_empty()
+                            && (needle.contains(&title) || title.contains(&needle)))
+                })
+                .map(|m| m.win_id)
+                .collect();
+            if matched_wins.is_empty() {
+                let all_toplevels: Vec<u32> = self
+                    .meta_by_remote
+                    .values()
+                    .filter(|m| m.kind == WindowKind::Toplevel)
+                    .map(|m| m.win_id)
+                    .collect();
+                if all_toplevels.len() == 1 {
+                    matched_wins = all_toplevels;
+                }
+            }
+            matched_wins.sort_unstable();
+            if !matched_wins.is_empty() {
+                for wid in matched_wins {
+                    self.bring_window_to_front(wid);
+                }
+                continue;
+            }
+            // No matching open toplevel (e.g. app was minimized/closed to tray):
+            // activate its remote tray icon so the app restores its window.
+            let tray_id = self
+                .remote_tray_labels
+                .iter()
+                .find(|(id, (title, tooltip))| {
+                    if needle.is_empty() {
+                        return false;
+                    }
+                    let id_l = id.to_lowercase();
+                    let t_l = title.trim().to_lowercase();
+                    let tip_l = tooltip.trim().to_lowercase();
+                    (!t_l.is_empty() && (needle.contains(&t_l) || t_l.contains(&needle)))
+                        || (!tip_l.is_empty()
+                            && (needle.contains(&tip_l) || tip_l.contains(&needle)))
+                        || id_l.contains(&needle)
+                })
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    if self.remote_tray_labels.len() == 1 {
+                        self.remote_tray_labels.keys().next().cloned()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(id) = tray_id {
+                tracing::info!("notification click -> C2S::TrayActivate '{id}'");
+                self.conn.send_reliable(C2S::TrayActivate { id, x: 0, y: 0 });
+            }
+        }
     }
 
     fn poll_tray_commands(&mut self, event_loop: &ActiveEventLoop) {
@@ -1467,6 +1555,7 @@ impl ApplicationHandler for SeamApp {
         self.ensure_manager_tray();
         self.drain_network(event_loop);
         self.poll_tray_commands(event_loop);
+        self.poll_notification_clicks();
         self.refresh_manager_menu_if_dirty();
         if let Some(deadline) = self.empty_exit_at {
             if Instant::now() >= deadline {
@@ -2017,21 +2106,79 @@ fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
     }
 }
 
-fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
+fn show_desktop_notification(
+    app_name: &str,
+    summary: &str,
+    body: &str,
+    click_tx: std::sync::mpsc::Sender<String>,
+) {
     #[cfg(target_os = "windows")]
     {
         use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::OnceLock;
         use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-            NOTIFYICONDATAW,
+            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+            NIM_DELETE, NOTIFYICONDATAW,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, LoadIconW, HWND_MESSAGE, IDI_APPLICATION,
-            WINDOW_EX_STYLE, WINDOW_STYLE,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            GetWindowLongPtrW, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetTimer,
+            SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, IDI_APPLICATION, MSG,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_NCDESTROY, WM_TIMER, WNDCLASSW,
         };
 
+        const WM_NOTIF_CALLBACK: u32 = WM_APP + 1;
+        const NIN_BALLOONHIDE: isize = 0x0403;
+        const NIN_BALLOONTIMEOUT: isize = 0x0404;
+        const NIN_BALLOONUSERCLICK: isize = 0x0405;
+        const NOTIF_TIMER_ID: usize = 1;
+
+        struct NotifState {
+            click_tx: std::sync::mpsc::Sender<String>,
+            app_name: String,
+        }
+
+        unsafe extern "system" fn notif_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_NOTIF_CALLBACK => {
+                    if lparam.0 == NIN_BALLOONUSERCLICK {
+                        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const NotifState;
+                        if !ptr.is_null() {
+                            let st = unsafe { &*ptr };
+                            let _ = st.click_tx.send(st.app_name.clone());
+                        }
+                        unsafe { PostQuitMessage(0) };
+                        return LRESULT(0);
+                    }
+                    if lparam.0 == NIN_BALLOONTIMEOUT || lparam.0 == NIN_BALLOONHIDE {
+                        unsafe { PostQuitMessage(0) };
+                        return LRESULT(0);
+                    }
+                }
+                WM_TIMER => {
+                    unsafe { PostQuitMessage(0) };
+                    return LRESULT(0);
+                }
+                WM_NCDESTROY => {
+                    let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut NotifState;
+                    if !ptr.is_null() {
+                        drop(unsafe { Box::from_raw(ptr) });
+                    }
+                }
+                _ => {}
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
         static NEXT_NOTIFY_ID: AtomicU32 = AtomicU32::new(0x574C_0001);
+        static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
         let clean = |s: &str| s.replace(['\r', '\n'], " ");
         let title = if app_name.is_empty() {
@@ -2054,15 +2201,23 @@ fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
         } else {
             clean(app_name)
         };
+        let clicked_app = app_name.to_string();
         let uid = NEXT_NOTIFY_ID.fetch_add(1, Ordering::Relaxed);
 
-        // Display the notification natively via Win32 `Shell_NotifyIconW` instead of
-        // spawning `powershell.exe`, so Windows attributes the toast to `wlcast` rather
-        // than "Windows PowerShell 5.1".
+        // Display the notification natively via Win32 `Shell_NotifyIconW` with a message
+        // loop so Windows attributes the toast to `wlcast` and clicking it wakes the app.
         std::thread::spawn(move || unsafe {
+            CLASS_REGISTERED.get_or_init(|| {
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(notif_wnd_proc),
+                    lpszClassName: w!("wlcast_notif_wnd"),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+            });
             let Ok(hwnd) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("STATIC"),
+                w!("wlcast_notif_wnd"),
                 w!("wlcast"),
                 WINDOW_STYLE(0),
                 0,
@@ -2076,11 +2231,18 @@ fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
             ) else {
                 return;
             };
+            let state_ptr = Box::into_raw(Box::new(NotifState {
+                click_tx,
+                app_name: clicked_app,
+            }));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: uid,
-                uFlags: NIF_INFO | NIF_TIP | NIF_ICON,
+                uFlags: NIF_INFO | NIF_TIP | NIF_ICON | NIF_MESSAGE,
+                uCallbackMessage: WM_NOTIF_CALLBACK,
                 hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
                 dwInfoFlags: NIIF_INFO,
                 ..Default::default()
@@ -2089,12 +2251,20 @@ fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
             write_utf16_fixed(&mut nid.szInfoTitle, &title);
             write_utf16_fixed(&mut nid.szInfo, &msg);
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                std::thread::sleep(Duration::from_secs(6));
+                let _ = SetTimer(Some(hwnd), NOTIF_TIMER_ID, 15_000, None);
+                let mut win_msg = MSG::default();
+                while GetMessageW(&mut win_msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&win_msg);
+                    DispatchMessageW(&win_msg);
+                }
+                let _ = KillTimer(Some(hwnd), NOTIF_TIMER_ID);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
             let _ = DestroyWindow(hwnd);
         });
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = click_tx;
     #[cfg(target_os = "macos")]
     {
         let title = if app_name.is_empty() {
