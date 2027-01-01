@@ -157,6 +157,8 @@ struct SeamApp {
     /// Guards OS `drag_window` / `drag_resize_window` so late async `WindowStartMove`
     /// messages after a quick click release never trap Windows in a modal move loop.
     left_button_down: HashSet<u32>,
+    /// Tracks deferred parent blur and popup-held focus across event turns on platforms without `WS_EX_NOACTIVATE`.
+    focus_tracker: PopupFocusTracker,
     /// Server-reported IME caret rectangle per window (takes precedence over `last_click_pos`).
     ime_cursor_rect: HashMap<u32, Rect>,
     /// True while the OS IME has an active preedit composition string (suppresses raw pinyin KeyEvents).
@@ -244,6 +246,7 @@ impl SeamApp {
             last_cursor: HashMap::new(),
             last_click_pos: HashMap::new(),
             left_button_down: HashSet::new(),
+            focus_tracker: PopupFocusTracker::default(),
             ime_cursor_rect: HashMap::new(),
             ime_composing: false,
             suppressed_keys: HashSet::new(),
@@ -608,6 +611,7 @@ impl SeamApp {
                 self.pending_server_resize.remove(&win_id);
                 self.last_window_state.remove(&win_id);
                 self.last_cursor.remove(&win_id);
+                self.focus_tracker.on_window_destroyed(win_id);
                 self.last_click_pos.remove(&win_id);
                 self.left_button_down.remove(&win_id);
                 self.ime_cursor_rect.remove(&win_id);
@@ -1003,6 +1007,10 @@ impl SeamApp {
         }
         match event_loop.create_window(attrs) {
             Ok(win) => {
+                #[cfg(target_os = "windows")]
+                if is_transient_overlay && !meta.accept_focus {
+                    set_window_no_activate(&win);
+                }
                 if !is_transient_overlay {
                     win.set_ime_allowed(true);
                     if let Some(l) = self.layouts.back() {
@@ -1225,6 +1233,7 @@ impl SeamApp {
         self.ime_cursor_rect.clear();
         self.last_click_pos.clear();
         self.left_button_down.clear();
+        self.focus_tracker.clear();
         self.pending_server_resize.clear();
         self.last_window_state.clear();
         self.had_remote_surface = false;
@@ -1573,6 +1582,9 @@ impl ApplicationHandler for SeamApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some((win_id, focused)) = self.focus_tracker.flush_pending() {
+            self.conn.send(C2S::WindowFocus { win_id, focused });
+        }
         self.ensure_manager_tray();
         self.drain_network(event_loop);
         self.poll_tray_commands(event_loop);
@@ -1892,10 +1904,12 @@ impl ApplicationHandler for SeamApp {
                     self.modifiers = ModifiersState::empty();
                     self.left_button_down.remove(&remote_id);
                 }
-                self.conn.send(C2S::WindowFocus {
-                    win_id: remote_id,
-                    focused,
-                });
+                for (win_id, f) in self
+                    .focus_tracker
+                    .on_focused(&self.meta_by_remote, remote_id, focused)
+                {
+                    self.conn.send(C2S::WindowFocus { win_id, focused: f });
+                }
             }
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled => {
@@ -2920,6 +2934,232 @@ mod tests {
             vec![10]
         );
     }
+
+    #[test]
+    fn popup_focus_tracker_handles_focus_out_before_focus_in_and_external_blur() {
+        let mut metas = HashMap::new();
+        metas.insert(1, test_meta(1, "微信", "wechat"));
+        metas.insert(
+            2,
+            WindowMeta {
+                win_id: 2,
+                kind: WindowKind::Popup,
+                parent_id: Some(1),
+                rel_x: 10,
+                rel_y: 20,
+                w: 256,
+                h: 380,
+                scale: 1.0,
+                title: String::new(),
+                app_id: "wayland-popup".into(),
+                accept_focus: false,
+                input_region: None,
+                decorated: false,
+            },
+        );
+        metas.insert(
+            3,
+            WindowMeta {
+                win_id: 3,
+                kind: WindowKind::Popup,
+                parent_id: Some(2),
+                rel_x: 20,
+                rel_y: 30,
+                w: 200,
+                h: 120,
+                scale: 1.0,
+                title: String::new(),
+                app_id: "wayland-popup".into(),
+                accept_focus: false,
+                input_region: None,
+                decorated: false,
+            },
+        );
+
+        let mut tracker = PopupFocusTracker::default();
+
+        // Realistic winit sequence on macOS/Linux: parent blurs before child popup gains focus.
+        assert_eq!(tracker.on_focused(&metas, 1, false), vec![]);
+        assert_eq!(tracker.on_focused(&metas, 2, true), vec![]);
+        assert_eq!(tracker.flush_pending(), None);
+
+        // Focus moves from popup 2 to nested submenu popup 3 in the same turn.
+        assert_eq!(tracker.on_focused(&metas, 2, false), vec![]);
+        assert_eq!(tracker.on_focused(&metas, 3, true), vec![]);
+        assert_eq!(tracker.flush_pending(), None);
+
+        // User switches to an external app while popup 3 holds focus: parent blur MUST flush.
+        assert_eq!(tracker.on_focused(&metas, 3, false), vec![]);
+        assert_eq!(tracker.flush_pending(), Some((1, false)));
+
+        // Parent regains focus, then user switches directly to an external app while popups exist.
+        assert_eq!(tracker.on_focused(&metas, 1, true), vec![(1, true)]);
+        assert_eq!(tracker.on_focused(&metas, 1, false), vec![]);
+        assert_eq!(tracker.flush_pending(), Some((1, false)));
+
+        // Focus returns from popup back to parent in the same turn: no spurious blur or re-focus.
+        assert_eq!(tracker.on_focused(&metas, 1, true), vec![(1, true)]);
+        assert_eq!(tracker.on_focused(&metas, 1, false), vec![]);
+        assert_eq!(tracker.on_focused(&metas, 2, true), vec![]);
+        assert_eq!(tracker.on_focused(&metas, 2, false), vec![]);
+        assert_eq!(tracker.on_focused(&metas, 1, true), vec![]);
+        assert_eq!(tracker.flush_pending(), None);
+
+        // Without any child popups open, parent blur forwards immediately.
+        metas.remove(&2);
+        metas.remove(&3);
+        assert_eq!(tracker.on_focused(&metas, 1, false), vec![(1, false)]);
+    }
+}
+
+/// Adds `WS_EX_NOACTIVATE` to non-focusable transient popups/menus on Windows so
+/// clicking inside them delivers pointer input without stealing OS focus from the
+/// parent toplevel (which would otherwise emit `Focused(false)` and cause Wayland
+/// toolkits like Qt to dismiss the popup before the click is processed).
+#[cfg(target_os = "windows")]
+fn set_window_no_activate(win: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if let Ok(handle) = win.window_handle() {
+        if let RawWindowHandle::Win32(h) = handle.as_raw() {
+            let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let new_style = ex_style | (WS_EX_NOACTIVATE.0 as isize);
+                if new_style != ex_style {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+                }
+            }
+        }
+    }
+}
+
+/// Tracks deferred parent blur and popup-held focus across a single `winit` event turn.
+///
+/// On platforms without `WS_EX_NOACTIVATE` (macOS, Linux X11/Wayland), clicking a child
+/// popup dispatches `Focused(false)` on the parent *before* `Focused(true)` on the popup.
+/// Deferring the parent's blur until `about_to_wait` lets the same-turn popup `Focused(true)`
+/// absorb it, while remembering which parent's blur was suppressed so that switching to an
+/// external app later still sends `C2S::WindowFocus { win_id: parent, focused: false }`.
+#[derive(Default)]
+struct PopupFocusTracker {
+    pending_blur: Option<u32>,
+    held_focus_parent: Option<(u32, u32)>,
+}
+
+impl PopupFocusTracker {
+    fn clear(&mut self) {
+        self.pending_blur = None;
+        self.held_focus_parent = None;
+    }
+
+    fn on_window_destroyed(&mut self, win_id: u32) {
+        if let Some((popup_id, parent_id)) = self.held_focus_parent {
+            if popup_id == win_id {
+                self.held_focus_parent = None;
+                self.pending_blur = Some(parent_id);
+            } else if parent_id == win_id {
+                self.held_focus_parent = None;
+            }
+        }
+        if self.pending_blur == Some(win_id) {
+            self.pending_blur = None;
+        }
+    }
+
+    fn flush_pending(&mut self) -> Option<(u32, bool)> {
+        self.pending_blur.take().map(|id| (id, false))
+    }
+
+    fn on_focused(
+        &mut self,
+        metas: &HashMap<u32, WindowMeta>,
+        remote_id: u32,
+        focused: bool,
+    ) -> Vec<(u32, bool)> {
+        let is_non_focusable_transient = metas
+            .get(&remote_id)
+            .is_some_and(|m| is_transient_kind(m.kind) && !m.accept_focus);
+
+        if is_non_focusable_transient {
+            if focused {
+                if let Some(parent_id) = self.pending_blur {
+                    if is_descendant_of(metas, remote_id, parent_id) {
+                        self.pending_blur = None;
+                        self.held_focus_parent = Some((remote_id, parent_id));
+                        return Vec::new();
+                    }
+                }
+                if let Some((_, parent_id)) = self.held_focus_parent {
+                    if is_descendant_of(metas, remote_id, parent_id) {
+                        self.held_focus_parent = Some((remote_id, parent_id));
+                    }
+                }
+            } else if let Some((popup_id, parent_id)) = self.held_focus_parent {
+                if popup_id == remote_id {
+                    self.held_focus_parent = None;
+                    self.pending_blur = Some(parent_id);
+                }
+            }
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        if focused {
+            if self.pending_blur == Some(remote_id) {
+                self.pending_blur = None;
+                return out;
+            }
+            if let Some(other) = self.pending_blur.take() {
+                out.push((other, false));
+            }
+            if let Some((_, held_parent)) = self.held_focus_parent.take() {
+                if held_parent != remote_id {
+                    out.push((held_parent, false));
+                } else {
+                    return out;
+                }
+            }
+            out.push((remote_id, true));
+        } else {
+            let has_transient_child = metas.values().any(|m| {
+                is_transient_kind(m.kind)
+                    && !m.accept_focus
+                    && is_descendant_of(metas, m.win_id, remote_id)
+            });
+            if has_transient_child {
+                if let Some(other) = self.pending_blur.replace(remote_id) {
+                    if other != remote_id {
+                        out.push((other, false));
+                    }
+                }
+            } else {
+                if let Some(other) = self.pending_blur.take() {
+                    if other != remote_id {
+                        out.push((other, false));
+                    }
+                }
+                out.push((remote_id, false));
+            }
+        }
+        out
+    }
+}
+
+fn is_descendant_of(metas: &HashMap<u32, WindowMeta>, child_id: u32, ancestor_id: u32) -> bool {
+    let mut cur = metas.get(&child_id).and_then(|m| m.parent_id);
+    for _ in 0..16 {
+        match cur {
+            Some(pid) if pid == ancestor_id => return true,
+            Some(pid) => cur = metas.get(&pid).and_then(|m| m.parent_id),
+            None => break,
+        }
+    }
+    false
 }
 
 /// Computes which hidden/minimized non-transient local windows should be restored
