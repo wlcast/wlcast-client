@@ -287,7 +287,11 @@ mod linux_gui_e2e {
     ) -> Option<Window> {
         let tree = conn.query_tree(root).ok()?.reply().ok()?;
         for child in tree.children {
-            if let Ok(attrs) = conn.get_window_attributes(child).and_then(|c| c.reply()) {
+            if let Some(attrs) = conn
+                .get_window_attributes(child)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
                 if attrs.map_state == MapState::VIEWABLE {
                     if get_window_title(conn, child).as_deref() == Some(expected) {
                         return Some(child);
@@ -436,11 +440,11 @@ mod linux_gui_e2e {
                 found_window = find_mapped_window_by_title(&xconn, root, "Wlcast GUI E2E");
             }
             if let Some(win) = found_window {
-                if let Ok(geom) = xconn.get_geometry(win).and_then(|c| c.reply()) {
+                if let Some(geom) = xconn.get_geometry(win).ok().and_then(|c| c.reply().ok()) {
                     if geom.width >= 64 && geom.height >= 64 {
                         let sample_x = (geom.width / 2).saturating_sub(16) as i16;
                         let sample_y = (geom.height / 2).saturating_sub(16) as i16;
-                        if let Ok(img) = xconn
+                        if let Some(img) = xconn
                             .get_image(
                                 ImageFormat::Z_PIXMAP,
                                 win,
@@ -450,7 +454,8 @@ mod linux_gui_e2e {
                                 32,
                                 !0u32,
                             )
-                            .and_then(|c| c.reply())
+                            .ok()
+                            .and_then(|c| c.reply().ok())
                         {
                             // 24-bit Xvfb ZPixmap is 4 bytes/pixel BGRX (little-endian).
                             let mut r_sum = 0u64;
