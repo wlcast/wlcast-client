@@ -1229,11 +1229,11 @@ impl SeamApp {
     }
 
     fn ensure_manager_tray(&mut self) {
-        if self.tray.has_manager() {
+        if self.tray.has_manager() || self.tray.manager_attempted() {
             return;
         }
         let state = self.manager_menu_state();
-        self.tray.ensure_manager(&state);
+        self.tray.ensure_manager(|| state);
         if self.tray.has_manager() {
             self.manager_menu_dirty = false;
         }

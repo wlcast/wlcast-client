@@ -170,15 +170,20 @@ mod imp {
             self.manager_tray.is_some()
         }
 
+        pub fn manager_attempted(&self) -> bool {
+            self.manager_attempted
+        }
+
         pub fn has_remote_icons(&self) -> bool {
             !self.remote_icons.is_empty()
         }
 
-        pub fn ensure_manager(&mut self, state: &ManagerMenuState) {
+        pub fn ensure_manager(&mut self, build_state: impl FnOnce() -> ManagerMenuState) {
             if self.manager_attempted || self.manager_tray.is_some() {
                 return;
             }
             self.manager_attempted = true;
+            let state = build_state();
             let (rgba, w, h) = build_wlcast_manager_icon_rgba();
             let icon = match tray_icon::Icon::from_rgba(rgba, w, h) {
                 Ok(i) => i,
@@ -187,7 +192,7 @@ mod imp {
                     return;
                 }
             };
-            let (menu, actions) = build_tray_icon_menu(state);
+            let (menu, actions) = build_tray_icon_menu(&state);
             let tooltip = format!("wlcast — {}", state.target);
             match tray_icon::TrayIconBuilder::new()
                 .with_icon(icon)
@@ -684,21 +689,26 @@ mod imp {
             self.manager.as_ref().is_some_and(|h| !h.is_closed())
         }
 
+        pub fn manager_attempted(&self) -> bool {
+            self.manager_attempted
+        }
+
         pub fn has_remote_icons(&self) -> bool {
             !self.remote_icons.is_empty()
         }
 
-        pub fn ensure_manager(&mut self, state: &ManagerMenuState) {
+        pub fn ensure_manager(&mut self, build_state: impl FnOnce() -> ManagerMenuState) {
             if self.manager_attempted {
                 return;
             }
             self.manager_attempted = true;
+            let state = build_state();
             let (rgba, w, h) = build_wlcast_manager_icon_rgba();
             let Some(argb) = rgba_to_argb32(&rgba) else {
                 return;
             };
             let tray = ManagerSniTray {
-                state: state.clone(),
+                state,
                 icon: ksni::Icon {
                     width: w as i32,
                     height: h as i32,
@@ -833,10 +843,13 @@ mod imp {
         pub fn has_manager(&self) -> bool {
             false
         }
+        pub fn manager_attempted(&self) -> bool {
+            true
+        }
         pub fn has_remote_icons(&self) -> bool {
             false
         }
-        pub fn ensure_manager(&mut self, _state: &ManagerMenuState) {}
+        pub fn ensure_manager(&mut self, _build_state: impl FnOnce() -> ManagerMenuState) {}
         pub fn update_manager_menu(&mut self, _state: &ManagerMenuState) {}
         pub fn upsert_remote_icon(
             &mut self,
