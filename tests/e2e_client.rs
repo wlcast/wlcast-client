@@ -525,4 +525,322 @@ mod linux_gui_e2e {
 
         server.stop();
     }
+
+    fn spawn_headless_weston(runtime_dir: &Path) -> (String, ChildGuard) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(runtime_dir).expect("create XDG_RUNTIME_DIR");
+        fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 XDG_RUNTIME_DIR");
+
+        let sock = format!("wayland-wlcast-e2e-{}", std::process::id());
+        let sock_path = runtime_dir.join(&sock);
+        let _ = fs::remove_file(&sock_path);
+
+        let child = Command::new("weston")
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .args([
+                "--backend=headless",
+                &format!("--socket={sock}"),
+                "--width=1280",
+                "--height=800",
+                "--idle-time=0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn weston --backend=headless (install weston)");
+        let mut guard = ChildGuard::new(child);
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if let Ok(Some(st)) = guard.0.as_mut().unwrap().try_wait() {
+                let err = guard.take_stderr_string();
+                panic!("weston exited prematurely with {st}\n--- weston stderr ---\n{err}");
+            }
+            if sock_path.exists() {
+                return (sock, guard);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if let Some(child) = guard.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let err = guard.take_stderr_string();
+        panic!("weston socket {} did not appear\n--- weston stderr ---\n{err}", sock_path.display());
+    }
+
+    /// Real desktop client GUI binary E2E under native Linux Wayland (`weston --backend=headless`):
+    /// - Removes `DISPLAY` and sets `WINIT_UNIX_BACKEND=wayland` so X11 fallback is impossible
+    /// - Spawns an embedded `iroh` server streaming real OpenH264 solid-cyan frames
+    /// - Launches the compiled `wlcast` binary with `WAYLAND_DEBUG=client`
+    /// - Asserts on the real Wayland wire protocol that `wlcast`:
+    ///   1) creates an `xdg_toplevel` titled `"Wlcast Wayland E2E"`
+    ///   2) attaches a `wl_shm` `wl_buffer` and commits the `wl_surface` (real frame presentation)
+    /// - Sends `WindowDestroy` and asserts `wlcast` exits cleanly with status 0
+    #[test]
+    fn e2e_gui_binary_wayland_connects_over_iroh_renders_window_and_exits_when_empty() {
+        use std::collections::VecDeque;
+        use std::io::{BufRead, BufReader};
+        use std::sync::Mutex;
+
+        let runtime_guard = super::TempDirGuard(super::make_temp_dir("wayland-gui-e2e"));
+        let (wl_sock, _weston) = spawn_headless_weston(&runtime_guard.0);
+
+        let atlas_w = 384usize;
+        let atlas_h = 256usize;
+        let win_w = 320u16;
+        let win_h = 240u16;
+        let idr_au = Arc::new(encode_solid_cyan_h264_idr(atlas_w, atlas_h, 1));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let close_window = Arc::new(AtomicBool::new(false));
+        let close_window_srv = close_window.clone();
+        let au_srv = idr_au.clone();
+
+        let server = spawn_iroh_server(
+            IrohServerConfig {
+                relay: IrohRelayConfig::Disabled,
+                key_path: None,
+                auth_token: Some("e2e-wayland-secret".to_string()),
+            },
+            stop,
+            move |mut transport| {
+                transport.send_control(
+                    &S2C::ServerHello {
+                        session_id: 100,
+                        video_codec: VideoCodec::H264,
+                        chroma: ChromaFormat::Yuv420,
+                        supports_audio: false,
+                    },
+                    false,
+                );
+                transport.send_control(
+                    &S2C::WindowCreate(WindowMeta {
+                        win_id: 1,
+                        kind: WindowKind::Toplevel,
+                        parent_id: None,
+                        rel_x: 0,
+                        rel_y: 0,
+                        w: win_w,
+                        h: win_h,
+                        scale: 1.0,
+                        title: "Wlcast Wayland E2E".to_string(),
+                        app_id: "org.wlcast.e2e.wayland".to_string(),
+                        accept_focus: true,
+                        input_region: None,
+                        decorated: true,
+                    }),
+                    false,
+                );
+                transport.send_control(
+                    &S2C::AtlasLayout {
+                        epoch: 1,
+                        atlas_w: atlas_w as u16,
+                        atlas_h: atlas_h as u16,
+                        slots: vec![AtlasSlot {
+                            win_id: 1,
+                            x: 0,
+                            y: 0,
+                            w: win_w,
+                            h: win_h,
+                        }],
+                    },
+                    false,
+                );
+
+                let mut sent_destroy = false;
+                let mut last_frame = Instant::now() - Duration::from_secs(1);
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    if close_window_srv.load(Ordering::SeqCst) && !sent_destroy {
+                        transport.send_control(&S2C::WindowDestroy { win_id: 1 }, false);
+                        sent_destroy = true;
+                    }
+                    if !sent_destroy && last_frame.elapsed() >= Duration::from_millis(100) {
+                        let _ = transport.send_video_au((*au_srv).clone());
+                        last_frame = Instant::now();
+                    }
+                    for ev in transport.poll_events(Duration::from_millis(40)) {
+                        match ev {
+                            ServerTransportEvent::RequestKeyframe if !sent_destroy => {
+                                let _ = transport.send_video_au((*au_srv).clone());
+                            }
+                            ServerTransportEvent::Disconnected => return,
+                            _ => {}
+                        }
+                    }
+                }
+            },
+        )
+        .expect("spawn_iroh_server");
+
+        let mut client_child = Command::new(wlcast_bin())
+            .env_remove("DISPLAY")
+            .env("XDG_RUNTIME_DIR", &runtime_guard.0)
+            .env("WAYLAND_DISPLAY", &wl_sock)
+            .env("WINIT_UNIX_BACKEND", "wayland")
+            .env("WAYLAND_DEBUG", "client")
+            .env("RUST_LOG", "info")
+            .args([
+                "--software",
+                "--decoder",
+                "openh264",
+                "--exit-when-empty",
+                "--iroh-relay",
+                "disabled",
+                "--token",
+                "e2e-wayland-secret",
+                &server.ticket,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn wlcast Wayland GUI binary");
+
+        let stderr = client_child.stderr.take().expect("client stderr piped");
+        let mut client_guard = ChildGuard::new(client_child);
+
+        let saw_title = Arc::new(AtomicBool::new(false));
+        let saw_attach = Arc::new(AtomicBool::new(false));
+        let saw_commit_after_attach = Arc::new(AtomicBool::new(false));
+        let recent_logs = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(120)));
+
+        let saw_title_t = saw_title.clone();
+        let saw_attach_t = saw_attach.clone();
+        let saw_commit_t = saw_commit_after_attach.clone();
+        let recent_logs_t = recent_logs.clone();
+        let log_reader = std::thread::spawn(move || {
+            use std::collections::{HashMap, HashSet};
+            let reader = BufReader::new(stderr);
+            // Map xdg_surface@X -> wl_surface@S, and xdg_toplevel@T -> wl_surface@S,
+            // so we only count attach+commit on the actual toplevel window surface
+            // (never CSD decoration subsurfaces or cursor surfaces).
+            let mut xdg_to_surface: HashMap<String, String> = HashMap::new();
+            let mut toplevel_to_surface: HashMap<String, String> = HashMap::new();
+            let mut target_surface: Option<String> = None;
+            let mut attached_surfaces: HashSet<String> = HashSet::new();
+            let mut committed_after_attach: HashSet<String> = HashSet::new();
+
+            let extract_token = |s: &str, prefix: &str| -> Option<String> {
+                let start = s.find(prefix)?;
+                let rest = &s[start..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '@')
+                    .unwrap_or(rest.len());
+                Some(rest[..end].to_string())
+            };
+
+            for line in reader.lines().map_while(Result::ok) {
+                if line.contains(".get_xdg_surface(") {
+                    if let (Some(xdg_s), Some(wl_s)) = (
+                        extract_token(&line, "xdg_surface@"),
+                        extract_token(&line, "wl_surface@"),
+                    ) {
+                        xdg_to_surface.insert(xdg_s, wl_s);
+                    }
+                } else if line.contains(".get_toplevel(") {
+                    if let (Some(xdg_s), Some(tl)) = (
+                        extract_token(&line, "xdg_surface@"),
+                        extract_token(&line, "xdg_toplevel@"),
+                    ) {
+                        if let Some(wl_s) = xdg_to_surface.get(&xdg_s) {
+                            toplevel_to_surface.insert(tl, wl_s.clone());
+                        }
+                    }
+                } else if line.contains("xdg_toplevel@")
+                    && line.contains("set_title(\"Wlcast Wayland E2E\")")
+                {
+                    if let Some(tl) = extract_token(&line, "xdg_toplevel@") {
+                        if let Some(wl_s) = toplevel_to_surface.get(&tl) {
+                            target_surface = Some(wl_s.clone());
+                            saw_title_t.store(true, Ordering::SeqCst);
+                            if attached_surfaces.contains(wl_s) {
+                                saw_attach_t.store(true, Ordering::SeqCst);
+                            }
+                            if committed_after_attach.contains(wl_s) {
+                                saw_commit_t.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                } else if line.contains(".attach(wl_buffer@") {
+                    if let Some(wl_s) = extract_token(&line, "wl_surface@") {
+                        attached_surfaces.insert(wl_s.clone());
+                        if target_surface.as_deref() == Some(wl_s.as_str()) {
+                            saw_attach_t.store(true, Ordering::SeqCst);
+                        }
+                    }
+                } else if line.contains(".commit()") {
+                    if let Some(wl_s) = extract_token(&line, "wl_surface@") {
+                        if attached_surfaces.contains(&wl_s) {
+                            committed_after_attach.insert(wl_s.clone());
+                            if target_surface.as_deref() == Some(wl_s.as_str()) {
+                                saw_commit_t.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut buf) = recent_logs_t.lock() {
+                    if buf.len() >= 120 {
+                        buf.pop_front();
+                    }
+                    buf.push_back(line);
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline
+            && !(saw_title.load(Ordering::SeqCst)
+                && saw_attach.load(Ordering::SeqCst)
+                && saw_commit_after_attach.load(Ordering::SeqCst))
+        {
+            if let Ok(Some(status)) = client_guard.0.as_mut().unwrap().try_wait() {
+                let _ = log_reader.join();
+                let tail = recent_logs
+                    .lock()
+                    .map(|b| b.iter().cloned().collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_default();
+                panic!("wlcast Wayland client exited prematurely with status {status}\n--- stderr tail ---\n{tail}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let got_title = saw_title.load(Ordering::SeqCst);
+        let got_attach = saw_attach.load(Ordering::SeqCst);
+        let got_commit = saw_commit_after_attach.load(Ordering::SeqCst);
+        if !(got_title && got_attach && got_commit) {
+            let tail = recent_logs
+                .lock()
+                .map(|b| b.iter().cloned().collect::<Vec<_>>().join("\n"))
+                .unwrap_or_default();
+            panic!(
+                "wlcast Wayland GUI E2E assertions failed (title={got_title}, attach={got_attach}, commit={got_commit})\n--- stderr tail ---\n{tail}"
+            );
+        }
+
+        // Signal server to destroy the window; wlcast must exit 0 via --exit-when-empty.
+        close_window.store(true, Ordering::SeqCst);
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        let mut exit_status = None;
+        while Instant::now() < exit_deadline {
+            if let Ok(Some(st)) = client_guard.0.as_mut().unwrap().try_wait() {
+                exit_status = Some(st);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status = exit_status
+            .expect("wlcast Wayland client did not exit after WindowDestroy with --exit-when-empty");
+        assert!(
+            status.success(),
+            "expected wlcast Wayland client clean exit 0 after WindowDestroy, got {status}"
+        );
+
+        let _ = log_reader.join();
+        server.stop();
+    }
 }
