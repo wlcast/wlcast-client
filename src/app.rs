@@ -1,0 +1,2765 @@
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use wlcast_proto::{
+    fnv1a64, split_bulk_c2s, AppEntry, AtlasSlot, BulkAssembler, BulkKind, C2S, CursorShape,
+    MAX_BULK_BYTES, Rect, S2C, WindowKind, WindowMeta, WindowStateAction,
+};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "windows")]
+use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
+use winit::window::{
+    CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, Window, WindowAttributes, WindowId,
+    WindowLevel,
+};
+
+use wlcast_core::webrtc::{ClientConnection, ClientEvent, ConnectOptions};
+use wlcast_core::IrohRelayConfig;
+
+use crate::keymap::winit_keycode_to_evdev;
+use crate::renderer::{create_renderer, Renderer};
+
+#[derive(Debug, Clone)]
+pub enum ConnectTarget {
+    WebRtc {
+        server: SocketAddr,
+        local_ip: IpAddr,
+    },
+    Iroh {
+        ticket: String,
+        relay: IrohRelayConfig,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectConfig {
+    pub target: ConnectTarget,
+    pub options: ConnectOptions,
+}
+
+impl ConnectConfig {
+    pub fn connect(&self) -> Result<ClientConnection, String> {
+        match &self.target {
+            ConnectTarget::WebRtc { server, local_ip } => {
+                ClientConnection::connect_with_options(*server, *local_ip, &self.options)
+            }
+            ConnectTarget::Iroh { ticket, relay } => {
+                ClientConnection::connect_iroh(ticket, relay, &self.options)
+            }
+        }
+    }
+
+    pub fn display_target(&self) -> String {
+        match &self.target {
+            ConnectTarget::WebRtc { server, .. } => server.to_string(),
+            ConnectTarget::Iroh { ticket, .. } => {
+                let short: String = ticket.chars().take(24).collect();
+                if ticket.chars().count() > 24 {
+                    format!("{short}…")
+                } else {
+                    short
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientUiConfig {
+    /// Exit client automatically once all remote windows and remote tray icons close.
+    pub exit_when_empty: bool,
+    /// Open external `http://`/`https://` links from remote apps in the local OS browser by default.
+    pub local_url_open: bool,
+    /// Additional host/domain rules (`exact.host`, `*.suffix`, `.suffix`) that stay in the remote browser.
+    pub remote_url_domains: Vec<String>,
+}
+
+impl Default for ClientUiConfig {
+    fn default() -> Self {
+        Self {
+            exit_when_empty: false,
+            local_url_open: true,
+            remote_url_domains: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunningAppGroup {
+    label: String,
+    win_ids: Vec<u32>,
+    any_visible: bool,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+enum ManagerMenuAction {
+    ToggleAppVisible(Vec<u32>),
+    BringAppFront(Vec<u32>),
+    CloseApp(Vec<u32>),
+    ForceQuitApp(Vec<u32>),
+    LaunchApp(String),
+    RefreshApps,
+    ToggleLocalUrlOpen,
+    ShowAll,
+    HideAll,
+    Reconnect,
+    QuitClient,
+}
+
+#[derive(Debug, Clone)]
+struct LayoutSnapshot {
+    epoch: u32,
+    atlas_w: u16,
+    atlas_h: u16,
+    slots: Vec<AtlasSlot>,
+}
+
+struct SeamApp {
+    conn: ClientConnection,
+    connect_cfg: ConnectConfig,
+    ui_cfg: ClientUiConfig,
+    disconnected: bool,
+    reconnect_at: Option<Instant>,
+    reconnect_attempt: u32,
+    renderer: Box<dyn Renderer>,
+    windows_by_remote: HashMap<u32, Arc<Window>>,
+    remote_by_winit: HashMap<WindowId, u32>,
+    meta_by_remote: HashMap<u32, WindowMeta>,
+    window_icons: HashMap<u32, (u16, u16, Vec<u8>)>,
+    /// Remote windows currently hidden via the Seam tray Session Manager.
+    hidden_windows: HashSet<u32>,
+    /// True while "Hide All" mode is active (suppresses automatic pop-up of hidden windows).
+    hide_all_active: bool,
+    /// Remote `.desktop` GUI applications advertised by the server for `Launch App >`.
+    remote_apps: Vec<AppEntry>,
+    /// Runtime toggle for opening external `http://`/`https://` links in the local OS browser.
+    local_url_open: bool,
+    layouts: VecDeque<LayoutSnapshot>,
+    active_layout: Option<LayoutSnapshot>,
+    clipboard: Option<arboard::Clipboard>,
+    last_clipboard: String,
+    last_clipboard_img_hash: u64,
+    last_clipboard_poll: Instant,
+    bulk_rx: BulkAssembler,
+    next_transfer_id: u32,
+    /// Per-window deadline until which local `WindowEvent::Resized` is NOT
+    /// forwarded as `C2S::WindowResize` (suppresses Windows transient WM_CREATE
+    /// size spikes and server-initiated `WindowUpdate` echo loops).
+    suppress_resize_until: HashMap<u32, Instant>,
+    /// Timestamp of the last user-initiated local resize per window, used to
+    /// prevent server `WindowUpdate` echoes from fighting active drags.
+    last_local_resize: HashMap<u32, Instant>,
+    /// Coalesced outbound resize requests flushed at most once every 50ms.
+    pending_resize: HashMap<u32, (u16, u16, f32)>,
+    /// Server-authoritative target sizes deferred while a window is minimized or mid-drag.
+    /// `(target_size, from_minimized)`: `from_minimized == true` takes precedence on restore.
+    pending_server_resize: HashMap<u32, (Size, bool)>,
+    /// Last synced `(maximized, fullscreen)` state per remote window, for bidirectional OS sync.
+    last_window_state: HashMap<u32, (bool, bool)>,
+    last_resize_flush: Instant,
+    /// Latest local logical cursor position per window, re-sent reliably before clicks/scrolls.
+    last_cursor: HashMap<u32, (f32, f32)>,
+    /// Last left-click logical position per window so the OS IME candidate box stays anchored.
+    last_click_pos: HashMap<u32, (f32, f32)>,
+    /// Remote windows where the primary (left) mouse button is currently held down.
+    /// Guards OS `drag_window` / `drag_resize_window` so late async `WindowStartMove`
+    /// messages after a quick click release never trap Windows in a modal move loop.
+    left_button_down: HashSet<u32>,
+    /// Server-reported IME caret rectangle per window (takes precedence over `last_click_pos`).
+    ime_cursor_rect: HashMap<u32, Rect>,
+    /// True while the OS IME has an active preedit composition string (suppresses raw pinyin KeyEvents).
+    ime_composing: bool,
+    /// Physical keys suppressed on press by the OS IME so their matching release is also suppressed.
+    suppressed_keys: HashSet<KeyCode>,
+    /// Current OS modifier state (so Ctrl/Alt/Super shortcuts are never suppressed as IME keys).
+    modifiers: ModifiersState,
+    /// True once this connection has observed at least one local window or tray icon.
+    had_remote_surface: bool,
+    /// Debounced auto-exit deadline when both local windows and local tray icons reach zero.
+    empty_exit_at: Option<Instant>,
+    #[cfg(windows)]
+    tray_icons: HashMap<String, tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    tray_id_by_icon_id: HashMap<tray_icon::TrayIconId, String>,
+    #[cfg(windows)]
+    manager_tray: Option<tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    manager_menu_actions: HashMap<tray_icon::menu::MenuId, ManagerMenuAction>,
+    #[cfg(windows)]
+    manager_menu_dirty: bool,
+}
+
+const EMPTY_EXIT_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+fn next_empty_exit_deadline(
+    current: Option<Instant>,
+    now: Instant,
+    disconnected: bool,
+    had_remote_surface: bool,
+    has_windows: bool,
+    has_tray_icons: bool,
+) -> Option<Instant> {
+    if disconnected || !had_remote_surface || has_windows || has_tray_icons {
+        None
+    } else {
+        Some(current.unwrap_or(now + EMPTY_EXIT_DEBOUNCE))
+    }
+}
+
+impl SeamApp {
+    fn new(
+        conn: ClientConnection,
+        connect_cfg: ConnectConfig,
+        ui_cfg: ClientUiConfig,
+        force_software: bool,
+    ) -> Self {
+        let clipboard = match arboard::Clipboard::new() {
+            Ok(cb) => Some(cb),
+            Err(e) => {
+                tracing::warn!("local clipboard unavailable: {e}");
+                None
+            }
+        };
+        let local_url_open = ui_cfg.local_url_open;
+        Self {
+            conn,
+            connect_cfg,
+            ui_cfg,
+            disconnected: false,
+            reconnect_at: None,
+            reconnect_attempt: 0,
+            renderer: create_renderer(force_software),
+            windows_by_remote: HashMap::new(),
+            remote_by_winit: HashMap::new(),
+            meta_by_remote: HashMap::new(),
+            window_icons: HashMap::new(),
+            hidden_windows: HashSet::new(),
+            hide_all_active: false,
+            remote_apps: Vec::new(),
+            local_url_open,
+            layouts: VecDeque::with_capacity(64),
+            active_layout: None,
+            clipboard,
+            last_clipboard: String::new(),
+            last_clipboard_img_hash: 0,
+            last_clipboard_poll: Instant::now() - Duration::from_secs(1),
+            bulk_rx: BulkAssembler::default(),
+            next_transfer_id: 1,
+            suppress_resize_until: HashMap::new(),
+            last_local_resize: HashMap::new(),
+            pending_resize: HashMap::new(),
+            pending_server_resize: HashMap::new(),
+            last_window_state: HashMap::new(),
+            last_resize_flush: Instant::now() - Duration::from_secs(1),
+            last_cursor: HashMap::new(),
+            last_click_pos: HashMap::new(),
+            left_button_down: HashSet::new(),
+            ime_cursor_rect: HashMap::new(),
+            ime_composing: false,
+            suppressed_keys: HashSet::new(),
+            modifiers: ModifiersState::empty(),
+            had_remote_surface: false,
+            empty_exit_at: None,
+            #[cfg(windows)]
+            tray_icons: HashMap::new(),
+            #[cfg(windows)]
+            tray_id_by_icon_id: HashMap::new(),
+            #[cfg(windows)]
+            manager_tray: None,
+            #[cfg(windows)]
+            manager_menu_actions: HashMap::new(),
+            #[cfg(windows)]
+            manager_menu_dirty: true,
+        }
+    }
+
+    fn mark_manager_menu_dirty(&mut self) {
+        #[cfg(windows)]
+        {
+            self.manager_menu_dirty = true;
+        }
+    }
+
+    fn has_manager_tray(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.manager_tray.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn should_auto_exit_when_empty(&self) -> bool {
+        self.ui_cfg.exit_when_empty || !self.has_manager_tray()
+    }
+
+    fn set_window_hidden(&mut self, win_id: u32, hidden: bool) {
+        let changed = if hidden {
+            self.hidden_windows.insert(win_id)
+        } else {
+            self.hidden_windows.remove(&win_id)
+        };
+        if !hidden {
+            self.hide_all_active = false;
+        }
+        if let Some(win) = self.windows_by_remote.get(&win_id) {
+            win.set_visible(!hidden);
+            if !hidden {
+                if win.is_minimized() == Some(true) {
+                    win.set_minimized(false);
+                }
+                win.focus_window();
+            }
+        }
+        // Keep transient popups/menus synchronized with their parent's visibility.
+        let child_ids: Vec<u32> = self
+            .meta_by_remote
+            .values()
+            .filter(|m| is_transient_kind(m.kind) && m.parent_id == Some(win_id))
+            .map(|m| m.win_id)
+            .collect();
+        for cid in child_ids {
+            if let Some(cwin) = self.windows_by_remote.get(&cid) {
+                cwin.set_visible(!hidden);
+            }
+        }
+        if changed {
+            self.conn.send_reliable(C2S::WindowSetVisible {
+                win_id,
+                visible: !hidden,
+            });
+            self.mark_manager_menu_dirty();
+        }
+    }
+
+    fn bring_window_to_front(&mut self, win_id: u32) {
+        if self.hidden_windows.contains(&win_id) {
+            self.set_window_hidden(win_id, false);
+        } else if let Some(win) = self.windows_by_remote.get(&win_id) {
+            if win.is_minimized() == Some(true) {
+                win.set_minimized(false);
+            }
+            win.focus_window();
+        }
+        self.conn.send_reliable(C2S::WindowFocus {
+            win_id,
+            focused: true,
+        });
+    }
+
+    fn hide_all_windows(&mut self) {
+        self.hide_all_active = true;
+        let toplevels: Vec<u32> = self
+            .meta_by_remote
+            .values()
+            .filter(|m| !is_transient_kind(m.kind))
+            .map(|m| m.win_id)
+            .collect();
+        for wid in toplevels {
+            self.set_window_hidden(wid, true);
+        }
+        self.mark_manager_menu_dirty();
+    }
+
+    fn show_all_windows(&mut self) {
+        self.hide_all_active = false;
+        let hidden: Vec<u32> = self.hidden_windows.iter().copied().collect();
+        for wid in hidden {
+            self.set_window_hidden(wid, false);
+        }
+        self.mark_manager_menu_dirty();
+    }
+
+    fn force_reconnect_now(&mut self) {
+        tracing::info!("user requested immediate reconnect from Seam tray");
+        self.handle_disconnect();
+        self.reconnect_attempt = 0;
+        self.reconnect_at = Some(Instant::now());
+        self.mark_manager_menu_dirty();
+    }
+
+    fn next_tid(&mut self) -> u32 {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn poll_local_clipboard(&mut self) {
+        if self.last_clipboard_poll.elapsed() < Duration::from_millis(450) {
+            return;
+        }
+        self.last_clipboard_poll = Instant::now();
+        let mut pending_png: Option<Vec<u8>> = None;
+        if let Some(cb) = self.clipboard.as_mut() {
+            // Check image before text: browsers/apps on Windows often populate both CF_DIB and
+            // a text/URL fallback simultaneously when copying an image.
+            if let Ok(img) = cb.get_image() {
+                if img.width > 0 && img.height > 0 {
+                    let h = fnv1a64(&img.bytes) ^ ((img.width as u64) << 32) ^ (img.height as u64);
+                    if h != self.last_clipboard_img_hash {
+                        self.last_clipboard_img_hash = h;
+                        self.last_clipboard.clear();
+                        if let Some(png_bytes) =
+                            encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)
+                        {
+                            if png_bytes.len() <= MAX_BULK_BYTES {
+                                pending_png = Some(png_bytes);
+                            } else {
+                                tracing::warn!(
+                                    "clipboard image too large to sync ({} > {} bytes)",
+                                    png_bytes.len(),
+                                    MAX_BULK_BYTES
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(text) = cb.get_text() {
+                if !text.is_empty() && text != self.last_clipboard {
+                    self.last_clipboard = text.clone();
+                    self.last_clipboard_img_hash = 0;
+                    tracing::debug!("clipboard sync client->server ({} bytes)", text.len());
+                    self.conn.send(C2S::ClipboardUpdate { text });
+                }
+            }
+        }
+        if let Some(png_bytes) = pending_png {
+            let tid = self.next_tid();
+            let chunks = split_bulk_c2s(
+                tid,
+                BulkKind::ClipboardImagePng,
+                0,
+                "clipboard.png",
+                &png_bytes,
+            );
+            tracing::info!(
+                "image clipboard sync client->server: {} bytes ({} chunks)",
+                png_bytes.len(),
+                chunks.len()
+            );
+            for c in chunks {
+                self.conn.send(c);
+            }
+        }
+    }
+
+    fn compute_popup_position(&self, parent_id: u32, rel_x: i32, rel_y: i32) -> Position {
+        let parent_native = self
+            .meta_by_remote
+            .get(&parent_id)
+            .map(|m| is_native_pixel_mode(m.scale))
+            .unwrap_or(true);
+        if parent_native {
+            if let Some(parent_win) = self.windows_by_remote.get(&parent_id) {
+                if let Ok(pos) = parent_win.inner_position() {
+                    return Position::Physical(PhysicalPosition::new(pos.x + rel_x, pos.y + rel_y));
+                }
+            }
+            if let Some(parent_meta) = self.meta_by_remote.get(&parent_id) {
+                return Position::Physical(PhysicalPosition::new(
+                    parent_meta.rel_x + rel_x,
+                    parent_meta.rel_y + rel_y,
+                ));
+            }
+            return Position::Physical(PhysicalPosition::new(rel_x.max(40), rel_y.max(40)));
+        }
+        if let Some(parent_win) = self.windows_by_remote.get(&parent_id) {
+            let scale = parent_win.scale_factor();
+            if let Ok(pos) = parent_win.inner_position() {
+                let logical = pos.to_logical::<f64>(scale);
+                return Position::Logical(LogicalPosition::new(
+                    logical.x + rel_x as f64,
+                    logical.y + rel_y as f64,
+                ));
+            }
+        }
+        if let Some(parent_meta) = self.meta_by_remote.get(&parent_id) {
+            return Position::Logical(LogicalPosition::new(
+                (parent_meta.rel_x + rel_x) as f64,
+                (parent_meta.rel_y + rel_y) as f64,
+            ));
+        }
+        Position::Logical(LogicalPosition::new(
+            rel_x.max(40) as f64,
+            rel_y.max(40) as f64,
+        ))
+    }
+
+    fn find_layout(&self, epoch: Option<u32>) -> Option<&LayoutSnapshot> {
+        if let Some(ep) = epoch {
+            if let Some(l) = self.layouts.iter().rev().find(|l| l.epoch == ep) {
+                return Some(l);
+            }
+        }
+        self.layouts.back()
+    }
+
+    fn has_local_tray_icons(&self) -> bool {
+        #[cfg(windows)]
+        {
+            !self.tray_icons.is_empty()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn update_empty_exit_deadline(&mut self) {
+        if !self.should_auto_exit_when_empty() {
+            self.empty_exit_at = None;
+            return;
+        }
+        self.empty_exit_at = next_empty_exit_deadline(
+            self.empty_exit_at,
+            Instant::now(),
+            self.disconnected,
+            self.had_remote_surface,
+            !self.windows_by_remote.is_empty(),
+            self.has_local_tray_icons(),
+        );
+    }
+
+    fn handle_s2c(&mut self, event_loop: &ActiveEventLoop, msg: S2C) {
+        match msg {
+            S2C::WindowCreate(meta) => {
+                let is_toplevel = !is_transient_kind(meta.kind);
+                self.create_local_window(event_loop, meta);
+                if !self.windows_by_remote.is_empty() {
+                    self.had_remote_surface = true;
+                    self.empty_exit_at = None;
+                }
+                if is_toplevel {
+                    self.mark_manager_menu_dirty();
+                }
+            }
+            S2C::WindowUpdate(patch) => {
+                let mut moved_overlay: Option<(u32, i32, i32)> = None;
+                let mut size_or_scale_changed =
+                    patch.w.is_some() || patch.h.is_some() || patch.scale.is_some();
+                let mut target_size: Option<Size> = None;
+                let mut is_toplevel = false;
+                if let Some(meta) = self.meta_by_remote.get_mut(&patch.win_id) {
+                    if let Some(x) = patch.rel_x {
+                        meta.rel_x = x;
+                    }
+                    if let Some(y) = patch.rel_y {
+                        meta.rel_y = y;
+                    }
+                    if let Some(w) = patch.w {
+                        meta.w = w;
+                    }
+                    if let Some(h) = patch.h {
+                        meta.h = h;
+                    }
+                    if let Some(s) = patch.scale {
+                        meta.scale = remote_scale_of(s);
+                    }
+                    if let Some(ref t) = patch.title {
+                        meta.title = t.clone();
+                    }
+                    is_toplevel = !is_transient_kind(meta.kind);
+                    if size_or_scale_changed {
+                        target_size = Some(if is_native_pixel_mode(meta.scale) {
+                            Size::Physical(PhysicalSize::new(
+                                meta.w.max(1) as u32,
+                                meta.h.max(1) as u32,
+                            ))
+                        } else {
+                            let (lw, lh) = meta_logical_size(meta.w, meta.h, meta.scale);
+                            Size::Logical(LogicalSize::new(lw as f64, lh as f64))
+                        });
+                    }
+                    if !is_toplevel && (patch.rel_x.is_some() || patch.rel_y.is_some()) {
+                        if let Some(pid) = meta.parent_id {
+                            moved_overlay = Some((pid, meta.rel_x, meta.rel_y));
+                        }
+                    }
+                } else {
+                    size_or_scale_changed = false;
+                }
+                if let Some((pid, rx, ry)) = moved_overlay {
+                    let pos = self.compute_popup_position(pid, rx, ry);
+                    if let Some(win) = self.windows_by_remote.get(&patch.win_id) {
+                        win.set_outer_position(pos);
+                    }
+                }
+                if is_toplevel && patch.scale.is_some() {
+                    self.update_toplevel_max_size(patch.win_id);
+                }
+                if let Some(win) = self.windows_by_remote.get(&patch.win_id) {
+                    if size_or_scale_changed {
+                        if let Some(target) = target_size {
+                            if win.is_minimized() == Some(true) {
+                                // Defer server resize until the window is unminimized so restore
+                                // does not overwrite the remote size with stale pre-minimize dims.
+                                self.pending_server_resize
+                                    .insert(patch.win_id, (target, true));
+                            } else {
+                                let recently_dragged = self
+                                    .last_local_resize
+                                    .get(&patch.win_id)
+                                    .is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+                                if recently_dragged {
+                                    // Defer clamped/authoritative server size until drag settles.
+                                    self.pending_server_resize
+                                        .insert(patch.win_id, (target, false));
+                                } else {
+                                    self.pending_server_resize.remove(&patch.win_id);
+                                    if Self::window_needs_resize(win, target) {
+                                        self.suppress_resize_until.insert(
+                                            patch.win_id,
+                                            Instant::now() + Duration::from_millis(200),
+                                        );
+                                        let _ = win.request_inner_size(target);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(title) = patch.title {
+                        win.set_title(&title);
+                        if is_toplevel {
+                            self.mark_manager_menu_dirty();
+                        }
+                    }
+                }
+            }
+            S2C::WindowDestroy { win_id } => {
+                let was_toplevel = self
+                    .meta_by_remote
+                    .remove(&win_id)
+                    .is_some_and(|m| !is_transient_kind(m.kind));
+                self.window_icons.remove(&win_id);
+                self.hidden_windows.remove(&win_id);
+                self.suppress_resize_until.remove(&win_id);
+                self.last_local_resize.remove(&win_id);
+                self.pending_resize.remove(&win_id);
+                self.pending_server_resize.remove(&win_id);
+                self.last_window_state.remove(&win_id);
+                self.last_cursor.remove(&win_id);
+                self.last_click_pos.remove(&win_id);
+                self.left_button_down.remove(&win_id);
+                self.ime_cursor_rect.remove(&win_id);
+                if let Some(win) = self.windows_by_remote.remove(&win_id) {
+                    self.remote_by_winit.remove(&win.id());
+                    self.renderer.remove_window(win_id);
+                }
+                if was_toplevel {
+                    self.mark_manager_menu_dirty();
+                }
+                self.update_empty_exit_deadline();
+            }
+            S2C::AtlasLayout {
+                epoch,
+                atlas_w,
+                atlas_h,
+                slots,
+            } => {
+                if self.layouts.len() >= 64 {
+                    self.layouts.pop_front();
+                }
+                self.layouts.push_back(LayoutSnapshot {
+                    epoch,
+                    atlas_w,
+                    atlas_h,
+                    slots,
+                });
+                let win_ids: Vec<u32> = self.windows_by_remote.keys().copied().collect();
+                for wid in win_ids {
+                    self.update_toplevel_max_size(wid);
+                }
+            }
+            S2C::ClipboardUpdate { text } => {
+                if !text.is_empty() && text != self.last_clipboard {
+                    self.last_clipboard = text.clone();
+                    self.last_clipboard_img_hash = 0;
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        if let Err(e) = cb.set_text(text) {
+                            tracing::warn!("set local clipboard failed: {e}");
+                        } else {
+                            tracing::debug!("clipboard sync server->client applied");
+                        }
+                    }
+                }
+            }
+            S2C::BulkChunk {
+                transfer_id,
+                kind,
+                name,
+                total_len,
+                offset,
+                data,
+            } => {
+                if let Some(done) = self.bulk_rx.push(
+                    transfer_id,
+                    kind,
+                    0,
+                    name,
+                    total_len,
+                    offset,
+                    &data,
+                ) {
+                    if done.kind == BulkKind::ClipboardImagePng {
+                        if let Some((w, h, rgba)) = decode_png_to_rgba(&done.bytes) {
+                            let h_val = fnv1a64(&rgba) ^ ((w as u64) << 32) ^ (h as u64);
+                            self.last_clipboard_img_hash = h_val;
+                            self.last_clipboard.clear();
+                            if let Some(cb) = self.clipboard.as_mut() {
+                                let img = arboard::ImageData {
+                                    width: w,
+                                    height: h,
+                                    bytes: Cow::Owned(rgba),
+                                };
+                                if let Err(e) = cb.set_image(img) {
+                                    tracing::warn!("set local image clipboard failed: {e}");
+                                } else {
+                                    tracing::info!(
+                                        "image clipboard sync server->client applied ({w}x{h})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            S2C::DesktopNotification {
+                app_name,
+                summary,
+                body,
+            } => {
+                tracing::info!("desktop notification [{app_name}] {summary}: {body}");
+                show_desktop_notification(&app_name, &summary, &body);
+            }
+            S2C::TrayUpdate {
+                id,
+                title,
+                tooltip,
+                icon_w,
+                icon_h,
+                icon_rgba,
+            } => {
+                self.upsert_tray_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
+                if self.has_local_tray_icons() {
+                    self.had_remote_surface = true;
+                    self.empty_exit_at = None;
+                }
+            }
+            S2C::WindowIcon {
+                win_id,
+                width,
+                height,
+                rgba,
+            } => {
+                let expected = width as usize * height as usize * 4;
+                if width > 0 && height > 0 && rgba.len() == expected {
+                    let is_transient = self
+                        .meta_by_remote
+                        .get(&win_id)
+                        .is_some_and(|m| is_transient_kind(m.kind));
+                    if !is_transient {
+                        if let Some(win) = self.windows_by_remote.get(&win_id) {
+                            if let Ok(icon) = winit::window::Icon::from_rgba(
+                                rgba.clone(),
+                                width as u32,
+                                height as u32,
+                            ) {
+                                win.set_window_icon(Some(icon.clone()));
+                                #[cfg(target_os = "windows")]
+                                win.set_taskbar_icon(Some(icon));
+                            }
+                        }
+                    }
+                    self.window_icons.insert(win_id, (width, height, rgba));
+                }
+            }
+            S2C::TrayRemove { id } => {
+                self.remove_tray_icon(&id);
+                self.update_empty_exit_deadline();
+            }
+            S2C::ImeState {
+                win_id,
+                enabled,
+                cursor_rect,
+            } => {
+                if !enabled {
+                    self.ime_cursor_rect.remove(&win_id);
+                } else if cursor_rect.w > 0 || cursor_rect.h > 0 {
+                    self.ime_cursor_rect.insert(win_id, cursor_rect);
+                }
+                if let Some(win) = self.windows_by_remote.get(&win_id) {
+                    win.set_ime_allowed(enabled);
+                }
+                if enabled {
+                    self.sync_ime_cursor_area(win_id);
+                }
+            }
+            S2C::WindowStartMove { win_id } => {
+                if self.left_button_down.remove(&win_id) {
+                    if let Some(win) = self.windows_by_remote.get(&win_id) {
+                        if let Err(e) = win.drag_window() {
+                            tracing::debug!("drag_window(0x{win_id:x}) failed: {e}");
+                        }
+                    }
+                }
+            }
+            S2C::WindowStartResize { win_id, direction } => {
+                if let Some(dir) = ewmh_resize_direction(direction) {
+                    if self.left_button_down.remove(&win_id) {
+                        if let Some(win) = self.windows_by_remote.get(&win_id) {
+                            if let Err(e) = win.drag_resize_window(dir) {
+                                tracing::debug!(
+                                    "drag_resize_window(0x{win_id:x}, {dir:?}) failed: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            S2C::WindowState { win_id, action } => {
+                let Some(win) = self.windows_by_remote.get(&win_id).cloned() else {
+                    return;
+                };
+                match action {
+                    WindowStateAction::SetMinimized(minimized) => {
+                        win.set_minimized(minimized);
+                    }
+                    WindowStateAction::SetMaximized(maximized) => {
+                        self.pending_server_resize.remove(&win_id);
+                        self.suppress_resize_until.remove(&win_id);
+                        let target = maximized.unwrap_or_else(|| !win.is_maximized());
+                        let cur_fs = win.fullscreen().is_some();
+                        self.last_window_state.insert(win_id, (target, cur_fs));
+                        win.set_maximized(target);
+                    }
+                    WindowStateAction::SetFullscreen(fullscreen) => {
+                        self.pending_server_resize.remove(&win_id);
+                        self.suppress_resize_until.remove(&win_id);
+                        let target = fullscreen.unwrap_or_else(|| win.fullscreen().is_none());
+                        let cur_max = win.is_maximized();
+                        self.last_window_state.insert(win_id, (cur_max, target));
+                        win.set_fullscreen(if target {
+                            Some(Fullscreen::Borderless(None))
+                        } else {
+                            None
+                        });
+                    }
+                    WindowStateAction::SetLevel(level) => {
+                        let wl = if level > 0 {
+                            WindowLevel::AlwaysOnTop
+                        } else if level < 0 {
+                            WindowLevel::AlwaysOnBottom
+                        } else {
+                            WindowLevel::Normal
+                        };
+                        win.set_window_level(wl);
+                    }
+                    WindowStateAction::Activate => {
+                        let is_hidden = self.hidden_windows.contains(&win_id);
+                        if should_auto_unhide(self.hide_all_active, is_hidden) {
+                            tracing::info!(
+                                "remote window 0x{win_id:x} activated while hidden -> auto-unhiding"
+                            );
+                            self.set_window_hidden(win_id, false);
+                        } else if !is_hidden {
+                            if win.is_minimized() == Some(true) {
+                                win.set_minimized(false);
+                            }
+                            win.focus_window();
+                        }
+                    }
+                    WindowStateAction::RequestAttention(critical) => {
+                        let kind = if critical {
+                            UserAttentionType::Critical
+                        } else {
+                            UserAttentionType::Informational
+                        };
+                        win.request_user_attention(Some(kind));
+                    }
+                }
+            }
+            S2C::AppList { apps } => {
+                tracing::info!("received {} launchable remote apps", apps.len());
+                self.remote_apps = apps;
+                self.mark_manager_menu_dirty();
+            }
+            S2C::OpenUrl { url } => {
+                if !is_valid_http_url(&url) {
+                    tracing::warn!("ignoring invalid S2C::OpenUrl payload: {url}");
+                } else if !self.local_url_open
+                    || should_open_remotely(&url, &self.ui_cfg.remote_url_domains)
+                {
+                    tracing::info!("routing URL back to remote browser: {url}");
+                    self.conn.send_reliable(C2S::OpenUrlRemote { url });
+                } else {
+                    tracing::info!("opening remote URL in local browser: {url}");
+                    if let Err(e) = open_url_locally(&url) {
+                        tracing::warn!(
+                            "failed to open URL locally ({e}); falling back to remote browser"
+                        );
+                        self.conn.send_reliable(C2S::OpenUrlRemote { url });
+                    }
+                }
+            }
+            S2C::CursorShape { win_id, shape } => {
+                if let Some(win) = self.windows_by_remote.get(&win_id) {
+                    win.set_cursor(cursor_shape_to_winit(shape));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn create_local_window(&mut self, event_loop: &ActiveEventLoop, meta: WindowMeta) {
+        if self.windows_by_remote.contains_key(&meta.win_id) {
+            return;
+        }
+        let is_transient_overlay = is_transient_kind(meta.kind);
+        let native_px = is_native_pixel_mode(meta.scale);
+        let (logical_w, logical_h) = meta_logical_size(meta.w, meta.h, meta.scale);
+        let initial_size: Size = if native_px {
+            Size::Physical(PhysicalSize::new(
+                meta.w.max(1) as u32,
+                meta.h.max(1) as u32,
+            ))
+        } else {
+            Size::Logical(LogicalSize::new(logical_w as f64, logical_h as f64))
+        };
+        let pos: Position = if let Some(pid) = meta.parent_id {
+            self.compute_popup_position(pid, meta.rel_x, meta.rel_y)
+        } else if native_px {
+            Position::Physical(PhysicalPosition::new(meta.rel_x, meta.rel_y))
+        } else {
+            Position::Logical(LogicalPosition::new(meta.rel_x as f64, meta.rel_y as f64))
+        };
+        let start_hidden = if is_transient_overlay {
+            meta.parent_id
+                .is_some_and(|pid| self.hidden_windows.contains(&pid))
+        } else {
+            self.hide_all_active
+        };
+        let mut attrs = WindowAttributes::default()
+            .with_title(meta.title.clone())
+            .with_inner_size(initial_size)
+            .with_position(pos)
+            .with_visible(!start_hidden);
+        if !is_transient_overlay {
+            if let Some((iw, ih, rgba)) = self.window_icons.get(&meta.win_id) {
+                if let Ok(icon) =
+                    winit::window::Icon::from_rgba(rgba.clone(), *iw as u32, *ih as u32)
+                {
+                    attrs = attrs.with_window_icon(Some(icon.clone()));
+                    #[cfg(target_os = "windows")]
+                    {
+                        attrs = attrs.with_taskbar_icon(Some(icon));
+                    }
+                }
+            }
+        }
+        if is_transient_overlay {
+            attrs = attrs
+                .with_decorations(false)
+                .with_active(false)
+                .with_window_level(WindowLevel::AlwaysOnTop);
+            #[cfg(target_os = "windows")]
+            {
+                attrs = attrs.with_skip_taskbar(true);
+            }
+        } else if !meta.decorated {
+            attrs = attrs.with_decorations(false);
+        }
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                if !is_transient_overlay {
+                    win.set_ime_allowed(true);
+                    if let Some(l) = self.layouts.back() {
+                        if native_px {
+                            win.set_max_inner_size(Some(Size::Physical(PhysicalSize::new(
+                                l.atlas_w.max(1) as u32,
+                                l.atlas_h.max(1) as u32,
+                            ))));
+                        } else {
+                            let (mw, mh) = atlas_max_logical_size(l.atlas_w, l.atlas_h, meta.scale);
+                            win.set_max_inner_size(Some(Size::Logical(LogicalSize::new(mw, mh))));
+                        }
+                    }
+                }
+                let local_scale = win.scale_factor() as f32;
+                let remote_scale = remote_scale_of(meta.scale);
+                let win = Arc::new(win);
+                let winit_id = win.id();
+                if let Err(e) = self.renderer.register_window(meta.win_id, win.clone()) {
+                    tracing::error!("register_window {} failed: {e}", meta.win_id);
+                    return;
+                }
+                let win_id = meta.win_id;
+                self.remote_by_winit.insert(winit_id, win_id);
+                self.windows_by_remote.insert(win_id, win);
+                self.suppress_resize_until
+                    .insert(win_id, Instant::now() + Duration::from_millis(300));
+                self.meta_by_remote.insert(win_id, meta);
+                if start_hidden && !is_transient_overlay {
+                    self.hidden_windows.insert(win_id);
+                    self.conn.send_reliable(C2S::WindowSetVisible {
+                        win_id,
+                        visible: false,
+                    });
+                }
+                if !is_transient_overlay && (local_scale - remote_scale).abs() > 0.05 {
+                    let inner_logical = self
+                        .windows_by_remote
+                        .get(&win_id)
+                        .map(|w| w.inner_size().to_logical::<u32>(local_scale as f64));
+                    let (req_w, req_h) = inner_logical
+                        .filter(|s| s.width > 0 && s.height > 0)
+                        .map(|s| (s.width, s.height))
+                        .unwrap_or((logical_w.max(1), logical_h.max(1)));
+                    self.conn.send(C2S::WindowResize {
+                        win_id,
+                        w: req_w.min(u16::MAX as u32) as u16,
+                        h: req_h.min(u16::MAX as u32) as u16,
+                        scale: local_scale,
+                    });
+                }
+            }
+            Err(e) => tracing::error!("create_window {} failed: {e}", meta.win_id),
+        }
+    }
+
+    fn drain_network(&mut self, event_loop: &ActiveEventLoop) {
+        if self.disconnected {
+            if let Some(due) = self.reconnect_at {
+                if Instant::now() >= due {
+                    tracing::info!(
+                        "attempting reconnect #{} to {} ...",
+                        self.reconnect_attempt,
+                        self.connect_cfg.display_target()
+                    );
+                    match self.connect_cfg.connect() {
+                        Ok(new_conn) => {
+                            tracing::info!("reconnected to seam-server!");
+                            self.conn = new_conn;
+                            self.disconnected = false;
+                            self.reconnect_at = None;
+                            self.reconnect_attempt = 0;
+                            self.mark_manager_menu_dirty();
+                        }
+                        Err(e) => {
+                            self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+                            let delay_secs = (1u64 << self.reconnect_attempt.min(3)).min(5);
+                            tracing::warn!(
+                                "reconnect failed: {e}; retrying in {delay_secs}s"
+                            );
+                            self.reconnect_at =
+                                Some(Instant::now() + Duration::from_secs(delay_secs));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut latest_frame = None;
+        loop {
+            match self.conn.events.try_recv() {
+                Ok(ClientEvent::Control(msg)) => self.handle_s2c(event_loop, msg),
+                Ok(ClientEvent::VideoFrame { epoch, frame }) => {
+                    latest_frame = Some((epoch, frame));
+                }
+                Ok(ClientEvent::EncodedVideo { .. }) | Ok(ClientEvent::AudioPcmu(_)) => {}
+                Ok(ClientEvent::Disconnected) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.handle_disconnect();
+                    return;
+                }
+                Ok(ClientEvent::Connected) => {
+                    self.conn.send_reliable(C2S::SetUrlForwarding {
+                        enabled: self.local_url_open,
+                    });
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            }
+        }
+
+        self.poll_tray_events();
+
+        if let Some((epoch, frame)) = latest_frame {
+            self.renderer.upload_frame(&frame);
+            if let Some(layout) = self.find_layout(epoch).cloned() {
+                for slot in &layout.slots {
+                    let remote_scale = self
+                        .meta_by_remote
+                        .get(&slot.win_id)
+                        .map(|m| remote_scale_of(m.scale))
+                        .unwrap_or(1.0);
+                    let local_scale = self
+                        .windows_by_remote
+                        .get(&slot.win_id)
+                        .map(|w| w.scale_factor() as f32)
+                        .unwrap_or(1.0);
+                    let eff_scale = effective_remote_scale(remote_scale, local_scale);
+                    self.renderer.render_window(
+                        slot.win_id,
+                        slot,
+                        layout.atlas_w,
+                        layout.atlas_h,
+                        eff_scale,
+                        local_scale,
+                    );
+                }
+                self.active_layout = Some(layout);
+            }
+        }
+    }
+
+    fn render_window_from_active_layout(&mut self, win_id: u32) {
+        let Some(layout) = self.active_layout.clone() else {
+            return;
+        };
+        let Some(slot) = layout.slots.iter().find(|s| s.win_id == win_id) else {
+            return;
+        };
+        let remote_scale = self
+            .meta_by_remote
+            .get(&win_id)
+            .map(|m| remote_scale_of(m.scale))
+            .unwrap_or(1.0);
+        let local_scale = self
+            .windows_by_remote
+            .get(&win_id)
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        let eff_scale = effective_remote_scale(remote_scale, local_scale);
+        self.renderer.render_window(
+            win_id,
+            slot,
+            layout.atlas_w,
+            layout.atlas_h,
+            eff_scale,
+            local_scale,
+        );
+    }
+
+    fn update_toplevel_max_size(&self, win_id: u32) {
+        let (Some(win), Some(meta), Some(layout)) = (
+            self.windows_by_remote.get(&win_id),
+            self.meta_by_remote.get(&win_id),
+            self.layouts.back(),
+        ) else {
+            return;
+        };
+        if is_transient_kind(meta.kind) {
+            return;
+        }
+        if is_native_pixel_mode(meta.scale) {
+            win.set_max_inner_size(Some(Size::Physical(PhysicalSize::new(
+                layout.atlas_w.max(1) as u32,
+                layout.atlas_h.max(1) as u32,
+            ))));
+        } else {
+            let (mw, mh) = atlas_max_logical_size(layout.atlas_w, layout.atlas_h, meta.scale);
+            win.set_max_inner_size(Some(Size::Logical(LogicalSize::new(mw, mh))));
+        }
+    }
+
+    fn reposition_child_overlays(&self, parent_id: u32) {
+        let children: Vec<(u32, i32, i32)> = self
+            .meta_by_remote
+            .values()
+            .filter(|m| is_transient_kind(m.kind) && m.parent_id == Some(parent_id))
+            .map(|m| (m.win_id, m.rel_x, m.rel_y))
+            .collect();
+        for (child_id, rx, ry) in children {
+            if let Some(child_win) = self.windows_by_remote.get(&child_id) {
+                let pos = self.compute_popup_position(parent_id, rx, ry);
+                child_win.set_outer_position(pos);
+            }
+        }
+    }
+
+    fn handle_disconnect(&mut self) {
+        tracing::warn!("server disconnected, scheduling auto-reconnect in 1s");
+        for win_id in self.windows_by_remote.keys().copied().collect::<Vec<_>>() {
+            self.renderer.remove_window(win_id);
+        }
+        self.windows_by_remote.clear();
+        self.remote_by_winit.clear();
+        self.meta_by_remote.clear();
+        self.window_icons.clear();
+        self.hidden_windows.clear();
+        self.hide_all_active = false;
+        self.layouts.clear();
+        self.active_layout = None;
+        self.suppressed_keys.clear();
+        self.ime_composing = false;
+        self.ime_cursor_rect.clear();
+        self.last_click_pos.clear();
+        self.left_button_down.clear();
+        self.pending_server_resize.clear();
+        self.last_window_state.clear();
+        self.had_remote_surface = false;
+        self.empty_exit_at = None;
+        #[cfg(windows)]
+        {
+            self.tray_icons.clear();
+            self.tray_id_by_icon_id.clear();
+        }
+        self.disconnected = true;
+        self.reconnect_attempt = 1;
+        self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+        self.mark_manager_menu_dirty();
+    }
+
+    fn sync_ime_cursor_area(&self, remote_id: u32) {
+        if let Some(win) = self.windows_by_remote.get(&remote_id) {
+            let native_px = self
+                .meta_by_remote
+                .get(&remote_id)
+                .map(|m| is_native_pixel_mode(m.scale))
+                .unwrap_or(true);
+            if let Some(&rect) = self.ime_cursor_rect.get(&remote_id) {
+                if native_px {
+                    win.set_ime_cursor_area(
+                        Position::Physical(PhysicalPosition::new(rect.x, rect.y)),
+                        Size::Physical(PhysicalSize::new(rect.w.max(1) as u32, rect.h.max(1) as u32)),
+                    );
+                } else {
+                    win.set_ime_cursor_area(
+                        Position::Logical(LogicalPosition::new(rect.x as f64, rect.y as f64)),
+                        Size::Logical(LogicalSize::new(rect.w.max(1) as f64, rect.h.max(1) as f64)),
+                    );
+                }
+            } else if let Some(&(x, y)) = self.last_click_pos.get(&remote_id) {
+                if native_px {
+                    win.set_ime_cursor_area(
+                        Position::Physical(PhysicalPosition::new(x.round() as i32, y.round() as i32)),
+                        Size::Physical(PhysicalSize::new(1, 24)),
+                    );
+                } else {
+                    win.set_ime_cursor_area(
+                        Position::Logical(LogicalPosition::new(x as f64, y as f64)),
+                        Size::Logical(LogicalSize::new(1.0, 24.0)),
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn upsert_tray_icon(
+        &mut self,
+        id: String,
+        title: String,
+        tooltip: String,
+        icon_w: u16,
+        icon_h: u16,
+        icon_rgba: Vec<u8>,
+    ) {
+        let tip = if !tooltip.is_empty() { tooltip } else { title };
+        let Ok(icon) = tray_icon::Icon::from_rgba(icon_rgba, icon_w as u32, icon_h as u32) else {
+            return;
+        };
+        if let Some(existing) = self.tray_icons.get(&id) {
+            let _ = existing.set_icon(Some(icon));
+            let _ = existing.set_tooltip(Some(tip));
+            return;
+        }
+        match tray_icon::TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip(tip)
+            .build()
+        {
+            Ok(tray) => {
+                tracing::info!("Windows system tray icon created for remote SNI '{id}'");
+                self.tray_id_by_icon_id.insert(tray.id().clone(), id.clone());
+                self.tray_icons.insert(id, tray);
+            }
+            Err(e) => tracing::warn!("create Windows tray icon failed: {e}"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn upsert_tray_icon(
+        &mut self,
+        _id: String,
+        _title: String,
+        _tooltip: String,
+        _icon_w: u16,
+        _icon_h: u16,
+        _icon_rgba: Vec<u8>,
+    ) {
+    }
+
+    #[cfg(windows)]
+    fn remove_tray_icon(&mut self, id: &str) {
+        if let Some(tray) = self.tray_icons.remove(id) {
+            self.tray_id_by_icon_id.remove(tray.id());
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn remove_tray_icon(&mut self, _id: &str) {}
+
+    #[cfg(windows)]
+    fn poll_tray_events(&mut self) {
+        while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            if let tray_icon::TrayIconEvent::Click {
+                id,
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                if let Some(remote_tray_id) = self.tray_id_by_icon_id.get(&id).cloned() {
+                    tracing::info!("tray left-click -> C2S::TrayActivate '{remote_tray_id}'");
+                    self.conn.send_reliable(C2S::TrayActivate {
+                        id: remote_tray_id,
+                        x: 0,
+                        y: 0,
+                    });
+                    // Also unminimize & focus the main local window immediately.
+                    if let Some((&win_id, _)) = self
+                        .meta_by_remote
+                        .iter()
+                        .find(|(_, m)| m.kind == WindowKind::Toplevel)
+                    {
+                        if let Some(win) = self.windows_by_remote.get(&win_id) {
+                            win.set_minimized(false);
+                            win.focus_window();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn poll_tray_events(&mut self) {}
+
+    #[cfg(windows)]
+    fn ensure_manager_tray(&mut self) {
+        if self.manager_tray.is_some() {
+            return;
+        }
+        let icon = match build_seam_manager_icon() {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::warn!("failed building Seam manager tray icon: {e}");
+                return;
+            }
+        };
+        let (menu, actions) = self.build_manager_menu();
+        let tooltip = format!("Seam — {}", self.connect_cfg.display_target());
+        match tray_icon::TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip(tooltip)
+            .with_menu(Box::new(menu))
+            .build()
+        {
+            Ok(tray) => {
+                self.manager_tray = Some(tray);
+                self.manager_menu_actions = actions;
+                self.manager_menu_dirty = false;
+                tracing::info!("initialized Seam Session Manager tray icon");
+            }
+            Err(e) => {
+                tracing::warn!("failed creating Seam manager tray icon: {e}");
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn ensure_manager_tray(&mut self) {}
+
+    #[cfg(windows)]
+    fn build_manager_menu(
+        &self,
+    ) -> (
+        tray_icon::menu::Menu,
+        HashMap<tray_icon::menu::MenuId, ManagerMenuAction>,
+    ) {
+        use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+        let menu = Menu::new();
+        let mut actions = HashMap::new();
+
+        let status_label = if self.disconnected {
+            format!("Seam · Reconnecting ({})...", self.connect_cfg.display_target())
+        } else {
+            format!("Seam · Connected ({})", self.connect_cfg.display_target())
+        };
+        let status_item = MenuItem::new(status_label, false, None);
+        let _ = menu.append(&status_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        // Running remote applications (grouped by app_id / title).
+        let groups = group_running_apps(&self.meta_by_remote, &self.hidden_windows);
+        if groups.is_empty() {
+            let empty_item = MenuItem::new("No running remote apps", false, None);
+            let _ = menu.append(&empty_item);
+        } else {
+            for group in groups {
+                let sub_label = if group.win_ids.len() > 1 {
+                    format!(
+                        "{} ({}){}",
+                        group.label,
+                        group.win_ids.len(),
+                        if group.any_visible { "" } else { " [Hidden]" }
+                    )
+                } else if group.any_visible {
+                    group.label.clone()
+                } else {
+                    format!("{} [Hidden]", group.label)
+                };
+                let sub = Submenu::new(sub_label, true);
+
+                let vis_item = CheckMenuItem::new("Show Window", true, group.any_visible, None);
+                actions.insert(
+                    vis_item.id().clone(),
+                    ManagerMenuAction::ToggleAppVisible(group.win_ids.clone()),
+                );
+                let _ = sub.append(&vis_item);
+
+                let front_item = MenuItem::new("Bring to Front", true, None);
+                actions.insert(
+                    front_item.id().clone(),
+                    ManagerMenuAction::BringAppFront(group.win_ids.clone()),
+                );
+                let _ = sub.append(&front_item);
+
+                let _ = sub.append(&PredefinedMenuItem::separator());
+
+                let close_item = MenuItem::new("Close App", true, None);
+                actions.insert(
+                    close_item.id().clone(),
+                    ManagerMenuAction::CloseApp(group.win_ids.clone()),
+                );
+                let _ = sub.append(&close_item);
+
+                let force_item = MenuItem::new("Force Quit", true, None);
+                actions.insert(
+                    force_item.id().clone(),
+                    ManagerMenuAction::ForceQuitApp(group.win_ids),
+                );
+                let _ = sub.append(&force_item);
+
+                let _ = menu.append(&sub);
+            }
+        }
+
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        // Remote `.desktop` application launcher submenu.
+        let launch_sub = Submenu::new("Launch Remote App", !self.disconnected);
+        if self.remote_apps.is_empty() {
+            let none_item = MenuItem::new("(No .desktop apps discovered)", false, None);
+            let _ = launch_sub.append(&none_item);
+        } else {
+            for app in &self.remote_apps {
+                let item = MenuItem::new(&app.name, !self.disconnected, None);
+                actions.insert(
+                    item.id().clone(),
+                    ManagerMenuAction::LaunchApp(app.id.clone()),
+                );
+                let _ = launch_sub.append(&item);
+            }
+        }
+        let _ = launch_sub.append(&PredefinedMenuItem::separator());
+        let refresh_item = MenuItem::new("Refresh App List", !self.disconnected, None);
+        actions.insert(refresh_item.id().clone(), ManagerMenuAction::RefreshApps);
+        let _ = launch_sub.append(&refresh_item);
+        let _ = menu.append(&launch_sub);
+
+        // Link routing preference.
+        let url_item = CheckMenuItem::new("Open Links Locally", true, self.local_url_open, None);
+        actions.insert(url_item.id().clone(), ManagerMenuAction::ToggleLocalUrlOpen);
+        let _ = menu.append(&url_item);
+
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        // Global session controls.
+        let show_all = MenuItem::new("Show All Windows", !self.disconnected, None);
+        actions.insert(show_all.id().clone(), ManagerMenuAction::ShowAll);
+        let _ = menu.append(&show_all);
+
+        let hide_all = MenuItem::new("Hide All Windows", !self.disconnected, None);
+        actions.insert(hide_all.id().clone(), ManagerMenuAction::HideAll);
+        let _ = menu.append(&hide_all);
+
+        let reconnect = MenuItem::new("Reconnect", true, None);
+        actions.insert(reconnect.id().clone(), ManagerMenuAction::Reconnect);
+        let _ = menu.append(&reconnect);
+
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        let quit = MenuItem::new("Quit Seam Client", true, None);
+        actions.insert(quit.id().clone(), ManagerMenuAction::QuitClient);
+        let _ = menu.append(&quit);
+
+        (menu, actions)
+    }
+
+    #[cfg(windows)]
+    fn refresh_manager_menu_if_dirty(&mut self) {
+        if !self.manager_menu_dirty {
+            return;
+        }
+        let Some(tray) = self.manager_tray.as_ref() else {
+            return;
+        };
+        let (menu, actions) = self.build_manager_menu();
+        tray.set_menu(Some(Box::new(menu)));
+        self.manager_menu_actions = actions;
+        self.manager_menu_dirty = false;
+    }
+
+    #[cfg(not(windows))]
+    fn refresh_manager_menu_if_dirty(&mut self) {}
+
+    #[cfg(windows)]
+    fn poll_manager_menu_events(&mut self, event_loop: &ActiveEventLoop) {
+        while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+            let Some(action) = self.manager_menu_actions.get(&ev.id).cloned() else {
+                continue;
+            };
+            match action {
+                ManagerMenuAction::ToggleAppVisible(win_ids) => {
+                    let any_visible = win_ids.iter().any(|id| !self.hidden_windows.contains(id));
+                    for wid in win_ids {
+                        self.set_window_hidden(wid, any_visible);
+                    }
+                }
+                ManagerMenuAction::BringAppFront(win_ids) => {
+                    for wid in win_ids {
+                        self.bring_window_to_front(wid);
+                    }
+                }
+                ManagerMenuAction::CloseApp(win_ids) => {
+                    for wid in win_ids {
+                        self.conn.send_reliable(C2S::WindowClose { win_id: wid });
+                    }
+                }
+                ManagerMenuAction::ForceQuitApp(win_ids) => {
+                    for wid in win_ids {
+                        self.conn
+                            .send_reliable(C2S::WindowForceClose { win_id: wid });
+                    }
+                }
+                ManagerMenuAction::LaunchApp(app_id) => {
+                    tracing::info!("launching remote app via Seam tray: {app_id}");
+                    self.conn.send_reliable(C2S::LaunchApp { id: app_id });
+                }
+                ManagerMenuAction::RefreshApps => {
+                    self.conn.send_reliable(C2S::RequestAppList);
+                }
+                ManagerMenuAction::ToggleLocalUrlOpen => {
+                    self.local_url_open = !self.local_url_open;
+                    tracing::info!("local URL opening toggled -> {}", self.local_url_open);
+                    self.conn.send_reliable(C2S::SetUrlForwarding {
+                        enabled: self.local_url_open,
+                    });
+                    self.mark_manager_menu_dirty();
+                }
+                ManagerMenuAction::ShowAll => {
+                    self.show_all_windows();
+                }
+                ManagerMenuAction::HideAll => {
+                    self.hide_all_windows();
+                }
+                ManagerMenuAction::Reconnect => {
+                    self.force_reconnect_now();
+                }
+                ManagerMenuAction::QuitClient => {
+                    tracing::info!("Quit Seam Client selected from tray");
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn poll_manager_menu_events(&mut self, _event_loop: &ActiveEventLoop) {}
+
+    fn window_needs_resize(win: &Window, target: Size) -> bool {
+        let scale = win.scale_factor();
+        match target {
+            Size::Physical(ps) => {
+                let cur = win.inner_size();
+                cur.width != ps.width || cur.height != ps.height
+            }
+            Size::Logical(ls) => {
+                let cur = win.inner_size().to_logical::<u32>(scale);
+                cur.width != ls.width as u32 || cur.height != ls.height as u32
+            }
+        }
+    }
+
+    fn apply_pending_server_resizes(&mut self) {
+        if self.pending_server_resize.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        for (&win_id, &(target, from_minimized)) in &self.pending_server_resize {
+            let Some(win) = self.windows_by_remote.get(&win_id) else {
+                ready.push((win_id, None));
+                continue;
+            };
+            if win.is_minimized() == Some(true) {
+                continue;
+            }
+            let drag_settled = from_minimized
+                || self
+                    .last_local_resize
+                    .get(&win_id)
+                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(800));
+            if drag_settled {
+                ready.push((win_id, Some(target)));
+            }
+        }
+        for (win_id, target) in ready {
+            self.pending_server_resize.remove(&win_id);
+            if let (Some(target), Some(win)) = (target, self.windows_by_remote.get(&win_id)) {
+                if Self::window_needs_resize(win, target) {
+                    self.suppress_resize_until
+                        .insert(win_id, Instant::now() + Duration::from_millis(200));
+                    let _ = win.request_inner_size(target);
+                }
+            }
+        }
+    }
+
+    fn flush_pending_resizes(&mut self) {
+        if self.pending_resize.is_empty()
+            || self.last_resize_flush.elapsed() < Duration::from_millis(50)
+        {
+            return;
+        }
+        self.last_resize_flush = Instant::now();
+        for (win_id, (w, h, scale)) in self.pending_resize.drain() {
+            self.conn.send(C2S::WindowResize {
+                win_id,
+                w,
+                h,
+                scale,
+            });
+        }
+    }
+}
+
+impl ApplicationHandler for SeamApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            std::time::Instant::now() + Duration::from_millis(8),
+        ));
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.ensure_manager_tray();
+        self.drain_network(event_loop);
+        self.poll_manager_menu_events(event_loop);
+        self.refresh_manager_menu_if_dirty();
+        if let Some(deadline) = self.empty_exit_at {
+            if Instant::now() >= deadline {
+                tracing::info!(
+                    "all remote windows and tray icons closed for {:?}; exiting client",
+                    EMPTY_EXIT_DEBOUNCE
+                );
+                event_loop.exit();
+                return;
+            }
+        }
+        self.apply_pending_server_resizes();
+        self.flush_pending_resizes();
+        self.poll_local_clipboard();
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            std::time::Instant::now() + Duration::from_millis(8),
+        ));
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(&remote_id) = self.remote_by_winit.get(&window_id) else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => {
+                self.conn.send(C2S::WindowClose { win_id: remote_id });
+                self.hidden_windows.remove(&remote_id);
+                let was_toplevel = self
+                    .meta_by_remote
+                    .remove(&remote_id)
+                    .is_some_and(|m| !is_transient_kind(m.kind));
+                if let Some(win) = self.windows_by_remote.remove(&remote_id) {
+                    self.remote_by_winit.remove(&win.id());
+                    self.renderer.remove_window(remote_id);
+                }
+                if was_toplevel {
+                    self.mark_manager_menu_dirty();
+                }
+                if self.should_auto_exit_when_empty()
+                    && self.windows_by_remote.is_empty()
+                    && !self.has_local_tray_icons()
+                {
+                    event_loop.exit();
+                } else {
+                    self.update_empty_exit_deadline();
+                }
+            }
+            WindowEvent::Resized(size) => {
+                self.renderer.resize_window(remote_id, size.width, size.height);
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
+                self.render_window_from_active_layout(remote_id);
+                if self
+                    .meta_by_remote
+                    .get(&remote_id)
+                    .is_some_and(|m| is_transient_kind(m.kind))
+                {
+                    return;
+                }
+                if let Some(&deadline) = self.suppress_resize_until.get(&remote_id) {
+                    if Instant::now() < deadline {
+                        return;
+                    }
+                }
+                if let Some(win) = self.windows_by_remote.get(&remote_id) {
+                    // Windows emits a small transient WM_SIZE (e.g. 160x28) when minimizing a
+                    // window; never forward minimized sizes to the remote X11/Wayland server.
+                    if win.is_minimized() == Some(true) {
+                        return;
+                    }
+                    // Keep remote _NET_WM_STATE in sync when the user maximizes/restores or
+                    // toggles fullscreen via local OS shortcuts (Win+Up/Down, Aero Snap, etc.).
+                    let cur_state = (win.is_maximized(), win.fullscreen().is_some());
+                    let prev_state = self
+                        .last_window_state
+                        .get(&remote_id)
+                        .copied()
+                        .unwrap_or((false, false));
+                    if cur_state != prev_state {
+                        self.last_window_state.insert(remote_id, cur_state);
+                        self.conn.send(C2S::WindowStateSync {
+                            win_id: remote_id,
+                            maximized: cur_state.0,
+                            fullscreen: cur_state.1,
+                        });
+                    }
+                    // If the remote app resized while we were minimized, apply that authoritative
+                    // size on restore instead of forwarding the stale pre-minimize dimensions back.
+                    if matches!(self.pending_server_resize.get(&remote_id), Some(&(_, true))) {
+                        if let Some((target, _)) = self.pending_server_resize.remove(&remote_id) {
+                            if Self::window_needs_resize(win, target) {
+                                self.suppress_resize_until.insert(
+                                    remote_id,
+                                    Instant::now() + Duration::from_millis(200),
+                                );
+                                let _ = win.request_inner_size(target);
+                            }
+                            return;
+                        }
+                    }
+                    let scale = win.scale_factor();
+                    let native_px = self
+                        .meta_by_remote
+                        .get(&remote_id)
+                        .map(|m| is_native_pixel_mode(m.scale))
+                        .unwrap_or(true);
+                    let (req_w, req_h) = if native_px {
+                        (
+                            size.width.min(u16::MAX as u32) as u16,
+                            size.height.min(u16::MAX as u32) as u16,
+                        )
+                    } else {
+                        let logical = size.to_logical::<u32>(scale);
+                        (
+                            logical.width.min(u16::MAX as u32) as u16,
+                            logical.height.min(u16::MAX as u32) as u16,
+                        )
+                    };
+                    if req_w > 0 && req_h > 0 {
+                        let changed = self
+                            .meta_by_remote
+                            .get(&remote_id)
+                            .map(|m| {
+                                if native_px {
+                                    m.w != req_w || m.h != req_h
+                                } else {
+                                    let (cur_lw, cur_lh) = meta_logical_size(m.w, m.h, m.scale);
+                                    cur_lw != req_w as u32 || cur_lh != req_h as u32
+                                }
+                            })
+                            .unwrap_or(true);
+                        if changed {
+                            if let Some(m) = self.meta_by_remote.get_mut(&remote_id) {
+                                if native_px {
+                                    m.w = req_w;
+                                    m.h = req_h;
+                                } else {
+                                    let rs = remote_scale_of(m.scale);
+                                    m.w = ((req_w as f32 * rs)
+                                        .round()
+                                        .clamp(1.0, u16::MAX as f32))
+                                        as u16;
+                                    m.h = ((req_h as f32 * rs)
+                                        .round()
+                                        .clamp(1.0, u16::MAX as f32))
+                                        as u16;
+                                }
+                            }
+                            self.pending_server_resize.remove(&remote_id);
+                            self.last_local_resize.insert(remote_id, Instant::now());
+                            self.pending_resize
+                                .insert(remote_id, (req_w, req_h, scale as f32));
+                            self.flush_pending_resizes();
+                        }
+                    }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                tracing::info!(
+                    "window 0x{:x} scale factor changed to {:.2}x",
+                    remote_id,
+                    scale_factor
+                );
+                self.update_toplevel_max_size(remote_id);
+                self.reposition_child_overlays(remote_id);
+                let is_overlay = self
+                    .meta_by_remote
+                    .get(&remote_id)
+                    .is_some_and(|m| is_transient_kind(m.kind));
+                if !is_overlay {
+                    let logical_dims = self
+                        .meta_by_remote
+                        .get(&remote_id)
+                        .map(|m| meta_logical_size(m.w, m.h, m.scale))
+                        .or_else(|| {
+                            self.windows_by_remote.get(&remote_id).and_then(|win| {
+                                let size = win.inner_size();
+                                if size.width > 0 && size.height > 0 {
+                                    let l = size.to_logical::<u32>(win.scale_factor());
+                                    (l.width > 0 && l.height > 0).then_some((l.width, l.height))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                    if let Some((lw, lh)) = logical_dims {
+                        self.pending_resize.insert(
+                            remote_id,
+                            (
+                                lw.min(u16::MAX as u32) as u16,
+                                lh.min(u16::MAX as u32) as u16,
+                                scale_factor as f32,
+                            ),
+                        );
+                        self.flush_pending_resizes();
+                    }
+                }
+                if let Some(win) = self.windows_by_remote.get(&remote_id) {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::Moved(_) => {
+                self.reposition_child_overlays(remote_id);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let native_px = self
+                    .meta_by_remote
+                    .get(&remote_id)
+                    .map(|m| is_native_pixel_mode(m.scale))
+                    .unwrap_or(true);
+                let (lx, ly) = if native_px {
+                    (position.x as f32, position.y as f32)
+                } else {
+                    let scale = self
+                        .windows_by_remote
+                        .get(&remote_id)
+                        .map(|w| w.scale_factor())
+                        .unwrap_or(1.0);
+                    ((position.x / scale) as f32, (position.y / scale) as f32)
+                };
+                self.last_cursor.insert(remote_id, (lx, ly));
+                self.conn.send(C2S::PointerMove {
+                    win_id: remote_id,
+                    x: lx,
+                    y: ly,
+                });
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left {
+                    match state {
+                        ElementState::Pressed => {
+                            self.left_button_down.insert(remote_id);
+                        }
+                        ElementState::Released => {
+                            self.left_button_down.remove(&remote_id);
+                        }
+                    }
+                }
+                let btn = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Middle => 3,
+                    _ => 0,
+                };
+                if let Some(&(x, y)) = self.last_cursor.get(&remote_id) {
+                    self.conn.send_reliable(C2S::PointerMove {
+                        win_id: remote_id,
+                        x,
+                        y,
+                    });
+                    if button == MouseButton::Left && state == ElementState::Pressed {
+                        self.last_click_pos.insert(remote_id, (x, y));
+                        self.sync_ime_cursor_area(remote_id);
+                    }
+                }
+                self.conn.send(C2S::PointerButton {
+                    win_id: remote_id,
+                    button: btn,
+                    pressed: state == ElementState::Pressed,
+                });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 32.0, p.y as f32 / 32.0),
+                };
+                if let Some(&(x, y)) = self.last_cursor.get(&remote_id) {
+                    self.conn.send_reliable(C2S::PointerMove {
+                        win_id: remote_id,
+                        x,
+                        y,
+                    });
+                }
+                self.conn.send(C2S::PointerScroll {
+                    win_id: remote_id,
+                    dx,
+                    dy,
+                });
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    let has_shortcut_mod = self.modifiers.control_key()
+                        || self.modifiers.alt_key()
+                        || self.modifiers.super_key();
+                    let is_ime_key = !has_shortcut_mod
+                        && (self.ime_composing
+                            || matches!(
+                                event.logical_key,
+                                Key::Named(NamedKey::Process) | Key::Unidentified(_)
+                            ));
+                    match event.state {
+                        ElementState::Pressed if is_ime_key => {
+                            self.suppressed_keys.insert(code);
+                            return;
+                        }
+                        ElementState::Released if self.suppressed_keys.remove(&code) => {
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if let Some(evdev) = winit_keycode_to_evdev(code) {
+                        self.conn.send(C2S::KeyEvent {
+                            keycode: evdev,
+                            pressed: event.state == ElementState::Pressed,
+                            modifiers: 0,
+                        });
+                    }
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    self.sync_ime_cursor_area(remote_id);
+                } else {
+                    self.ime_composing = false;
+                    self.suppressed_keys.clear();
+                    self.modifiers = ModifiersState::empty();
+                    self.left_button_down.remove(&remote_id);
+                }
+                self.conn.send(C2S::WindowFocus {
+                    win_id: remote_id,
+                    focused,
+                });
+            }
+            WindowEvent::Ime(ime) => match ime {
+                Ime::Enabled => {
+                    // Ime::Enabled only means IME is turned on for this window, NOT that an
+                    // active preedit composition is in progress. Setting ime_composing=true here
+                    // would swallow Backspace/Enter/Arrows when not composing.
+                    self.sync_ime_cursor_area(remote_id);
+                }
+                Ime::Commit(text) => {
+                    self.ime_composing = false;
+                    if !text.is_empty() {
+                        tracing::info!("IME commit -> server: {} bytes", text.len());
+                        self.conn.send(C2S::ImeCommit {
+                            win_id: remote_id,
+                            text,
+                        });
+                    }
+                }
+                Ime::Preedit(text, cursor) => {
+                    self.ime_composing = !text.is_empty();
+                    if self.ime_composing {
+                        self.sync_ime_cursor_area(remote_id);
+                    }
+                    self.conn.send(C2S::ImePreedit {
+                        win_id: remote_id,
+                        text,
+                        cursor: cursor.map(|(a, b)| (a as u32, b as u32)),
+                    });
+                }
+                Ime::Disabled => {
+                    self.ime_composing = false;
+                    self.suppressed_keys.clear();
+                }
+            },
+            WindowEvent::DroppedFile(path) => {
+                let meta = match std::fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        tracing::warn!("failed inspecting dropped file {}: {e}", path.display());
+                        return;
+                    }
+                };
+                if !meta.is_file() {
+                    tracing::warn!("ignoring non-regular dropped path: {}", path.display());
+                    return;
+                }
+                if meta.len() == 0 {
+                    tracing::warn!("ignoring empty dropped file: {}", path.display());
+                    return;
+                }
+                if meta.len() > MAX_BULK_BYTES as u64 {
+                    tracing::warn!(
+                        "dropped file {} exceeds {} MiB limit ({} bytes)",
+                        path.display(),
+                        MAX_BULK_BYTES / (1024 * 1024),
+                        meta.len()
+                    );
+                    return;
+                }
+                match std::fs::read(&path) {
+                    Ok(bytes) if bytes.is_empty() => {
+                        tracing::warn!("ignoring empty dropped file: {}", path.display());
+                    }
+                    Ok(bytes) if bytes.len() > MAX_BULK_BYTES => {
+                        tracing::warn!(
+                            "dropped file {} exceeds {} MiB limit ({} bytes)",
+                            path.display(),
+                            MAX_BULK_BYTES / (1024 * 1024),
+                            bytes.len()
+                        );
+                    }
+                    Ok(bytes) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("dropped-file")
+                            .to_string();
+                        let tid = self.next_tid();
+                        let chunks = split_bulk_c2s(
+                            tid,
+                            BulkKind::FileDrop,
+                            remote_id,
+                            &name,
+                            &bytes,
+                        );
+                        tracing::info!(
+                            "file drop client->server: {} ({} bytes, {} chunks) -> win=0x{:x}",
+                            name,
+                            bytes.len(),
+                            chunks.len(),
+                            remote_id
+                        );
+                        for c in chunks {
+                            self.conn.send(c);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("failed reading dropped file {}: {e}", path.display());
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_window_from_active_layout(remote_id);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run_gui(
+    conn: ClientConnection,
+    connect_cfg: ConnectConfig,
+    ui_cfg: ClientUiConfig,
+    force_software: bool,
+) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("event loop init failed: {e}"))?;
+    let mut app = SeamApp::new(conn, connect_cfg, ui_cfg, force_software);
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("event loop failed: {e}"))
+}
+
+fn encode_rgba_to_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    Some(out)
+}
+
+fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for chunk in raw.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for chunk in raw.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((w, h, rgba))
+}
+
+fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let title = if app_name.is_empty() {
+            summary.to_string()
+        } else {
+            format!("{app_name} · {summary}")
+        };
+        let esc = |s: &str| s.replace('\'', "''").replace(['\r', '\n'], " ");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $n = New-Object System.Windows.Forms.NotifyIcon; \
+             $n.Icon = [System.Drawing.SystemIcons]::Information; \
+             $n.Visible = $true; \
+             $n.ShowBalloonTip(5000, '{}', '{}', [System.Windows.Forms.ToolTipIcon]::Info); \
+             Start-Sleep -Seconds 6; $n.Dispose()",
+            esc(&title),
+            esc(body)
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let title = if app_name.is_empty() {
+            summary.to_string()
+        } else {
+            format!("{app_name}: {summary}")
+        };
+        let _ = std::process::Command::new("notify-send")
+            .args([&title, body])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (app_name, summary, body);
+    }
+}
+
+#[inline]
+fn is_transient_kind(kind: WindowKind) -> bool {
+    matches!(kind, WindowKind::Popup | WindowKind::Menu | WindowKind::Tooltip)
+}
+
+#[inline]
+fn remote_scale_of(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.max(0.25)
+    } else {
+        1.0
+    }
+}
+
+/// Returns true when the remote window is rendered at 1x (e.g. standard X11 apps) and should be
+/// mapped 1:1 to local physical pixels rather than DPI-upscaled on HiDPI displays.
+#[inline]
+fn is_native_pixel_mode(remote_scale: f32) -> bool {
+    (remote_scale_of(remote_scale) - 1.0).abs() <= 0.05
+}
+
+/// Effective remote scale passed to the renderer so 1x windows draw 1:1 to local physical pixels.
+#[inline]
+fn effective_remote_scale(remote_scale: f32, local_scale: f32) -> f32 {
+    if is_native_pixel_mode(remote_scale) {
+        remote_scale_of(local_scale)
+    } else {
+        remote_scale_of(remote_scale)
+    }
+}
+
+/// Convert remote window buffer dimensions `(w, h)` and `scale` into logical points.
+fn meta_logical_size(w: u16, h: u16, scale: f32) -> (u32, u32) {
+    let rs = remote_scale_of(scale) as f64;
+    let lw = ((w as f64) / rs).round().max(1.0) as u32;
+    let lh = ((h as f64) / rs).round().max(1.0) as u32;
+    (lw, lh)
+}
+
+/// Compute the maximum logical size a toplevel window can grow to without exceeding the atlas.
+fn atlas_max_logical_size(atlas_w: u16, atlas_h: u16, remote_scale: f32) -> (f64, f64) {
+    let rs = remote_scale_of(remote_scale) as f64;
+    (
+        ((atlas_w as f64) / rs).floor().max(1.0),
+        ((atlas_h as f64) / rs).floor().max(1.0),
+    )
+}
+
+/// Map protocol `CursorShape` to winit `CursorIcon`.
+fn cursor_shape_to_winit(shape: CursorShape) -> CursorIcon {
+    match shape {
+        CursorShape::Default => CursorIcon::Default,
+        CursorShape::ContextMenu => CursorIcon::ContextMenu,
+        CursorShape::Help => CursorIcon::Help,
+        CursorShape::Pointer => CursorIcon::Pointer,
+        CursorShape::Progress => CursorIcon::Progress,
+        CursorShape::Wait => CursorIcon::Wait,
+        CursorShape::Cell => CursorIcon::Cell,
+        CursorShape::Crosshair => CursorIcon::Crosshair,
+        CursorShape::Text => CursorIcon::Text,
+        CursorShape::VerticalText => CursorIcon::VerticalText,
+        CursorShape::Alias => CursorIcon::Alias,
+        CursorShape::Copy => CursorIcon::Copy,
+        CursorShape::Move => CursorIcon::Move,
+        CursorShape::NoDrop => CursorIcon::NoDrop,
+        CursorShape::NotAllowed => CursorIcon::NotAllowed,
+        CursorShape::Grab => CursorIcon::Grab,
+        CursorShape::Grabbing => CursorIcon::Grabbing,
+        CursorShape::EResize => CursorIcon::EResize,
+        CursorShape::NResize => CursorIcon::NResize,
+        CursorShape::NeResize => CursorIcon::NeResize,
+        CursorShape::NwResize => CursorIcon::NwResize,
+        CursorShape::SResize => CursorIcon::SResize,
+        CursorShape::SeResize => CursorIcon::SeResize,
+        CursorShape::SwResize => CursorIcon::SwResize,
+        CursorShape::WResize => CursorIcon::WResize,
+        CursorShape::EwResize => CursorIcon::EwResize,
+        CursorShape::NsResize => CursorIcon::NsResize,
+        CursorShape::NeswResize => CursorIcon::NeswResize,
+        CursorShape::NwseResize => CursorIcon::NwseResize,
+        CursorShape::ColResize => CursorIcon::ColResize,
+        CursorShape::RowResize => CursorIcon::RowResize,
+        CursorShape::AllScroll => CursorIcon::AllScroll,
+        CursorShape::ZoomIn => CursorIcon::ZoomIn,
+        CursorShape::ZoomOut => CursorIcon::ZoomOut,
+    }
+}
+
+/// Map EWMH `_NET_WM_MOVERESIZE` direction (0..=7) to winit `ResizeDirection`.
+fn ewmh_resize_direction(direction: u8) -> Option<ResizeDirection> {
+    match direction {
+        0 => Some(ResizeDirection::NorthWest),
+        1 => Some(ResizeDirection::North),
+        2 => Some(ResizeDirection::NorthEast),
+        3 => Some(ResizeDirection::East),
+        4 => Some(ResizeDirection::SouthEast),
+        5 => Some(ResizeDirection::South),
+        6 => Some(ResizeDirection::SouthWest),
+        7 => Some(ResizeDirection::West),
+        _ => None,
+    }
+}
+
+/// Returns true when a hidden window should automatically pop back into view on activation.
+/// When "Hide All" mode is active, automatic unhide is suppressed until the user explicitly shows windows.
+#[inline]
+fn should_auto_unhide(hide_all_active: bool, is_hidden: bool) -> bool {
+    is_hidden && !hide_all_active
+}
+
+/// Group running toplevel remote windows by `app_id` (or fallback window title) for the tray menu.
+#[allow(dead_code)]
+fn group_running_apps(
+    meta_by_remote: &HashMap<u32, WindowMeta>,
+    hidden_windows: &HashSet<u32>,
+) -> Vec<RunningAppGroup> {
+    let mut by_key: std::collections::BTreeMap<String, (String, Vec<u32>)> =
+        std::collections::BTreeMap::new();
+    for meta in meta_by_remote.values() {
+        if is_transient_kind(meta.kind) {
+            continue;
+        }
+        let raw_label = if !meta.app_id.trim().is_empty() {
+            meta.app_id.trim().to_string()
+        } else if !meta.title.trim().is_empty() {
+            meta.title.trim().to_string()
+        } else {
+            format!("Window 0x{:x}", meta.win_id)
+        };
+        let key = raw_label.to_ascii_lowercase();
+        let entry = by_key.entry(key).or_insert_with(|| (raw_label, Vec::new()));
+        entry.1.push(meta.win_id);
+    }
+    by_key
+        .into_values()
+        .map(|(label, mut win_ids)| {
+            win_ids.sort_unstable();
+            let any_visible = win_ids.iter().any(|id| !hidden_windows.contains(id));
+            RunningAppGroup {
+                label,
+                win_ids,
+                any_visible,
+            }
+        })
+        .collect()
+}
+
+/// Validate that a URL uses `http://` or `https://` and contains no control characters.
+fn is_valid_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && extract_url_host(trimmed).is_some()
+}
+
+/// Extract lowercase hostname (without port or IPv6 brackets) from an `http://` or `https://` URL.
+fn extract_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        r
+    } else {
+        let idx = trimmed.find("://")?;
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        &trimmed[idx + 3..]
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Returns true when a URL should be opened inside the remote host instead of the local browser.
+fn should_open_remotely(url: &str, remote_domains: &[String]) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return true;
+    };
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "127.0.0.1"
+        || host.starts_with("127.")
+        || host == "::1"
+        || host == "0.0.0.0"
+    {
+        return true;
+    }
+    for raw_rule in remote_domains {
+        let rule = raw_rule.trim().trim_end_matches('.').to_ascii_lowercase();
+        if rule.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = rule.strip_prefix("*.") {
+            if !suffix.is_empty()
+                && (host == suffix || host.ends_with(&format!(".{suffix}")))
+            {
+                return true;
+            }
+        } else if let Some(suffix) = rule.strip_prefix('.') {
+            if !suffix.is_empty() && host.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if host == rule {
+            return true;
+        }
+    }
+    false
+}
+
+/// Open an `http://` or `https://` URL in the local operating system's default browser.
+fn open_url_locally(url: &str) -> Result<(), String> {
+    if !is_valid_http_url(url) {
+        return Err("invalid http/https url".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err(format!("ShellExecuteW failed with code {}", res.0 as isize));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("open failed: {e}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("xdg-open failed: {e}"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = url;
+        Err("unsupported platform".into())
+    }
+}
+
+/// Programmatic 32x32 Seam badge icon (teal rounded square with a crisp white 'S' seam curve).
+#[cfg(windows)]
+fn build_seam_manager_icon() -> Result<tray_icon::Icon, String> {
+    const W: usize = 32;
+    const H: usize = 32;
+    let mut rgba = vec![0u8; W * H * 4];
+    for y in 0..H {
+        for x in 0..W {
+            let idx = (y * W + x) * 4;
+            // Rounded square mask (radius 6px).
+            let dx = if x < 6 {
+                6 - x
+            } else if x >= W - 6 {
+                x - (W - 7)
+            } else {
+                0
+            };
+            let dy = if y < 6 {
+                6 - y
+            } else if y >= H - 6 {
+                y - (H - 7)
+            } else {
+                0
+            };
+            if dx * dx + dy * dy > 36 {
+                continue;
+            }
+            // Subtle teal-to-indigo gradient background.
+            let t = (x + y) as f32 / (W + H - 2) as f32;
+            let mut r = (24.0 + 30.0 * t) as u8;
+            let mut g = (148.0 - 38.0 * t) as u8;
+            let mut b = (196.0 + 28.0 * t) as u8;
+
+            // Crisp white horizontal bars forming a stylized 'S' glyph.
+            let in_s = ((7..=10).contains(&y) && (9..=22).contains(&x))
+                || ((14..=17).contains(&y) && (9..=22).contains(&x))
+                || ((21..=24).contains(&y) && (9..=22).contains(&x))
+                || ((9..=16).contains(&y) && (9..=12).contains(&x))
+                || ((16..=23).contains(&y) && (19..=22).contains(&x));
+            if in_s {
+                r = 255;
+                g = 255;
+                b = 255;
+            }
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    tray_icon::Icon::from_rgba(rgba, W as u32, H as u32)
+        .map_err(|e| format!("tray_icon::Icon::from_rgba failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ewmh_resize_direction_maps_all_eight_edges() {
+        assert_eq!(ewmh_resize_direction(0), Some(ResizeDirection::NorthWest));
+        assert_eq!(ewmh_resize_direction(3), Some(ResizeDirection::East));
+        assert_eq!(ewmh_resize_direction(4), Some(ResizeDirection::SouthEast));
+        assert_eq!(ewmh_resize_direction(7), Some(ResizeDirection::West));
+        assert_eq!(cursor_shape_to_winit(CursorShape::Pointer), CursorIcon::Pointer);
+        assert_eq!(cursor_shape_to_winit(CursorShape::Text), CursorIcon::Text);
+        assert_eq!(cursor_shape_to_winit(CursorShape::EwResize), CursorIcon::EwResize);
+        assert_eq!(ewmh_resize_direction(8), None);
+    }
+
+    #[test]
+    fn meta_logical_size_divides_hidpi_buffer_dimensions() {
+        assert_eq!(meta_logical_size(800, 600, 1.0), (800, 600));
+        assert_eq!(meta_logical_size(1600, 1200, 2.0), (800, 600));
+        assert_eq!(meta_logical_size(1200, 900, 1.5), (800, 600));
+        assert_eq!(meta_logical_size(0, 0, f32::NAN), (1, 1));
+    }
+
+    #[test]
+    fn atlas_max_logical_size_accounts_for_remote_scale() {
+        assert_eq!(atlas_max_logical_size(1920, 1080, 1.0), (1920.0, 1080.0));
+        assert_eq!(atlas_max_logical_size(1920, 1080, 2.0), (960.0, 540.0));
+        assert_eq!(atlas_max_logical_size(1920, 1080, 1.5), (1280.0, 720.0));
+    }
+
+    #[test]
+    fn native_pixel_mode_maps_1x_windows_one_to_one_on_hidpi_monitors() {
+        assert!(is_native_pixel_mode(1.0));
+        assert!(is_native_pixel_mode(f32::NAN));
+        assert!(!is_native_pixel_mode(0.5));
+        assert!(!is_native_pixel_mode(0.75));
+        assert!(!is_native_pixel_mode(1.5));
+        assert!(!is_native_pixel_mode(2.0));
+        assert_eq!(effective_remote_scale(1.0, 1.5), 1.5);
+        assert_eq!(effective_remote_scale(1.0, 2.0), 2.0);
+        assert_eq!(effective_remote_scale(0.5, 1.5), 0.5);
+        assert_eq!(effective_remote_scale(1.5, 1.5), 1.5);
+        assert_eq!(effective_remote_scale(2.0, 1.5), 2.0);
+    }
+
+    #[test]
+    fn empty_exit_deadline_requires_seen_surface_and_no_windows_or_tray() {
+        let now = Instant::now();
+        // Before any window or tray icon arrives, never schedule exit.
+        assert_eq!(
+            next_empty_exit_deadline(None, now, false, false, false, false),
+            None
+        );
+        // While disconnected (reconnecting), never schedule exit.
+        assert_eq!(
+            next_empty_exit_deadline(None, now, true, true, false, false),
+            None
+        );
+        // Active tray icon (e.g. minimized to systray) keeps client alive.
+        assert_eq!(
+            next_empty_exit_deadline(None, now, false, true, false, true),
+            None
+        );
+        // Active window keeps client alive.
+        assert_eq!(
+            next_empty_exit_deadline(None, now, false, true, true, false),
+            None
+        );
+        // 0 windows + 0 tray after having seen a surface schedules debounced exit.
+        let deadline = next_empty_exit_deadline(None, now, false, true, false, false)
+            .expect("should schedule debounced exit");
+        assert_eq!(deadline, now + EMPTY_EXIT_DEBOUNCE);
+        // Repeated checks preserve the original deadline instead of resetting it.
+        assert_eq!(
+            next_empty_exit_deadline(
+                Some(deadline),
+                now + Duration::from_millis(500),
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(deadline)
+        );
+        // A new window or tray icon cancels the pending exit.
+        assert_eq!(
+            next_empty_exit_deadline(Some(deadline), now, false, true, true, false),
+            None
+        );
+        assert_eq!(
+            next_empty_exit_deadline(Some(deadline), now, false, true, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_unhide_triggers_when_hidden_unless_hide_all_active() {
+        assert!(should_auto_unhide(false, true));
+        assert!(!should_auto_unhide(false, false));
+        assert!(!should_auto_unhide(true, true));
+        assert!(!should_auto_unhide(true, false));
+    }
+
+    #[test]
+    fn group_running_apps_groups_toplevels_and_ignores_transients() {
+        let mut metas = HashMap::new();
+        metas.insert(
+            10,
+            WindowMeta {
+                win_id: 10,
+                parent_id: None,
+                kind: WindowKind::Toplevel,
+                title: "WeChat".into(),
+                app_id: "wechat".into(),
+                w: 900,
+                h: 600,
+                rel_x: 0,
+                rel_y: 0,
+                scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
+            },
+        );
+        metas.insert(
+            11,
+            WindowMeta {
+                win_id: 11,
+                parent_id: Some(10),
+                kind: WindowKind::Popup,
+                title: "Menu".into(),
+                app_id: "wechat".into(),
+                w: 150,
+                h: 200,
+                rel_x: 10,
+                rel_y: 10,
+                scale: 1.0,
+                decorated: false,
+                accept_focus: false,
+                input_region: None,
+            },
+        );
+        metas.insert(
+            12,
+            WindowMeta {
+                win_id: 12,
+                parent_id: None,
+                kind: WindowKind::Toplevel,
+                title: "Photo Viewer".into(),
+                app_id: "WeChat".into(),
+                w: 800,
+                h: 600,
+                rel_x: 0,
+                rel_y: 0,
+                scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
+            },
+        );
+        metas.insert(
+            20,
+            WindowMeta {
+                win_id: 20,
+                parent_id: None,
+                kind: WindowKind::Toplevel,
+                title: "Chromium".into(),
+                app_id: "chromium".into(),
+                w: 1200,
+                h: 800,
+                rel_x: 0,
+                rel_y: 0,
+                scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
+            },
+        );
+
+        let mut hidden = HashSet::new();
+        hidden.insert(20);
+
+        let groups = group_running_apps(&metas, &hidden);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label.to_ascii_lowercase(), "chromium");
+        assert_eq!(groups[0].win_ids, vec![20]);
+        assert!(!groups[0].any_visible);
+        assert_eq!(groups[1].label.to_ascii_lowercase(), "wechat");
+        assert_eq!(groups[1].win_ids, vec![10, 12]);
+        assert!(groups[1].any_visible);
+    }
+
+    #[test]
+    fn client_url_routing_matches_loopback_and_domains() {
+        let rules = vec!["*.corp.internal".to_string(), "sso.example.org".to_string()];
+        assert!(is_valid_http_url("https://github.com/stkevintan/seam"));
+        assert!(!is_valid_http_url("file:///etc/passwd"));
+        assert!(!is_valid_http_url("https://evil.com/\nfoo"));
+        assert!(should_open_remotely("http://127.0.0.1:8080/cb", &rules));
+        assert!(should_open_remotely("http://localhost:3000", &rules));
+        assert!(should_open_remotely("https://git.corp.internal/pr", &rules));
+        assert!(should_open_remotely("https://sso.example.org/login", &rules));
+        assert!(!should_open_remotely("https://github.com/stkevintan/seam", &rules));
+    }
+}
+

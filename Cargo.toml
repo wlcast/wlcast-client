@@ -1,0 +1,36 @@
+[package]
+name = "wlcast-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Cross-platform desktop client for wlcast (winit/wgpu/softbuffer, WebRTC & iroh QUIC)"
+
+[[bin]]
+name = "wlcast"
+path = "src/main.rs"
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+wlcast-proto = { git = "https://github.com/wlcast/wlcast.git", branch = "main" }
+wlcast-core = { git = "https://github.com/wlcast/wlcast.git", branch = "main" }
+str0m = "0.26"
+winit = "0.30"
+softbuffer = "0.4"
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+png = "0.17"
+wgpu = { version = "31", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
