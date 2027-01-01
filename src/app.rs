@@ -25,6 +25,9 @@ use wlcast_core::IrohRelayConfig;
 
 use crate::keymap::winit_keycode_to_evdev_mapped;
 use crate::renderer::{create_renderer, Renderer};
+use crate::tray::{
+    ManagerMenuAction, ManagerMenuState, PlatformTray, RunningAppGroup, TrayCommand,
+};
 
 #[derive(Debug, Clone)]
 pub enum ConnectTarget {
@@ -93,29 +96,6 @@ impl Default for ClientUiConfig {
             swap_super_ctrl: cfg!(target_os = "macos"),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RunningAppGroup {
-    label: String,
-    win_ids: Vec<u32>,
-    any_visible: bool,
-}
-
-#[cfg(windows)]
-#[derive(Debug, Clone)]
-enum ManagerMenuAction {
-    ToggleAppVisible(Vec<u32>),
-    BringAppFront(Vec<u32>),
-    CloseApp(Vec<u32>),
-    ForceQuitApp(Vec<u32>),
-    LaunchApp(String),
-    RefreshApps,
-    ToggleLocalUrlOpen,
-    ShowAll,
-    HideAll,
-    Reconnect,
-    QuitClient,
 }
 
 #[derive(Debug, Clone)]
@@ -189,15 +169,7 @@ struct SeamApp {
     had_remote_surface: bool,
     /// Debounced auto-exit deadline when both local windows and local tray icons reach zero.
     empty_exit_at: Option<Instant>,
-    #[cfg(windows)]
-    tray_icons: HashMap<String, tray_icon::TrayIcon>,
-    #[cfg(windows)]
-    tray_id_by_icon_id: HashMap<tray_icon::TrayIconId, String>,
-    #[cfg(windows)]
-    manager_tray: Option<tray_icon::TrayIcon>,
-    #[cfg(windows)]
-    manager_menu_actions: HashMap<tray_icon::menu::MenuId, ManagerMenuAction>,
-    #[cfg(windows)]
+    tray: PlatformTray,
     manager_menu_dirty: bool,
 }
 
@@ -272,35 +244,17 @@ impl SeamApp {
             modifiers: ModifiersState::empty(),
             had_remote_surface: false,
             empty_exit_at: None,
-            #[cfg(windows)]
-            tray_icons: HashMap::new(),
-            #[cfg(windows)]
-            tray_id_by_icon_id: HashMap::new(),
-            #[cfg(windows)]
-            manager_tray: None,
-            #[cfg(windows)]
-            manager_menu_actions: HashMap::new(),
-            #[cfg(windows)]
+            tray: PlatformTray::new(),
             manager_menu_dirty: true,
         }
     }
 
     fn mark_manager_menu_dirty(&mut self) {
-        #[cfg(windows)]
-        {
-            self.manager_menu_dirty = true;
-        }
+        self.manager_menu_dirty = true;
     }
 
     fn has_manager_tray(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.manager_tray.is_some()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        self.tray.has_manager()
     }
 
     fn should_auto_exit_when_empty(&self) -> bool {
@@ -509,14 +463,7 @@ impl SeamApp {
     }
 
     fn has_local_tray_icons(&self) -> bool {
-        #[cfg(windows)]
-        {
-            !self.tray_icons.is_empty()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        self.tray.has_remote_icons()
     }
 
     fn update_empty_exit_deadline(&mut self) {
@@ -1094,8 +1041,6 @@ impl SeamApp {
             }
         }
 
-        self.poll_tray_events();
-
         if let Some((epoch, frame)) = latest_frame {
             self.renderer.upload_frame(&frame);
             if let Some(layout) = self.find_layout(epoch).cloned() {
@@ -1212,11 +1157,7 @@ impl SeamApp {
         self.last_window_state.clear();
         self.had_remote_surface = false;
         self.empty_exit_at = None;
-        #[cfg(windows)]
-        {
-            self.tray_icons.clear();
-            self.tray_id_by_icon_id.clear();
-        }
+        self.tray.clear_remote_icons();
         self.disconnected = true;
         self.reconnect_attempt = 1;
         self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
@@ -1258,7 +1199,18 @@ impl SeamApp {
         }
     }
 
-    #[cfg(windows)]
+    fn manager_menu_state(&self) -> ManagerMenuState {
+        ManagerMenuState {
+            target: self.connect_cfg.display_target(),
+            disconnected: self.disconnected,
+            running_apps: group_running_apps(&self.meta_by_remote, &self.hidden_windows),
+            remote_apps: self.remote_apps.clone(),
+            local_url_open: self.local_url_open,
+            swap_super_ctrl: self.ui_cfg.swap_super_ctrl,
+            show_cmd_ctrl_toggle: cfg!(target_os = "macos"),
+        }
+    }
+
     fn upsert_tray_icon(
         &mut self,
         id: String,
@@ -1268,69 +1220,44 @@ impl SeamApp {
         icon_h: u16,
         icon_rgba: Vec<u8>,
     ) {
-        let tip = if !tooltip.is_empty() { tooltip } else { title };
-        let Ok(icon) = tray_icon::Icon::from_rgba(icon_rgba, icon_w as u32, icon_h as u32) else {
-            return;
-        };
-        if let Some(existing) = self.tray_icons.get(&id) {
-            let _ = existing.set_icon(Some(icon));
-            let _ = existing.set_tooltip(Some(tip));
-            return;
-        }
-        match tray_icon::TrayIconBuilder::new()
-            .with_icon(icon)
-            .with_tooltip(tip)
-            .build()
-        {
-            Ok(tray) => {
-                tracing::info!("Windows system tray icon created for remote SNI '{id}'");
-                self.tray_id_by_icon_id.insert(tray.id().clone(), id.clone());
-                self.tray_icons.insert(id, tray);
-            }
-            Err(e) => tracing::warn!("create Windows tray icon failed: {e}"),
-        }
+        self.tray
+            .upsert_remote_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
     }
 
-    #[cfg(not(windows))]
-    fn upsert_tray_icon(
-        &mut self,
-        _id: String,
-        _title: String,
-        _tooltip: String,
-        _icon_w: u16,
-        _icon_h: u16,
-        _icon_rgba: Vec<u8>,
-    ) {
-    }
-
-    #[cfg(windows)]
     fn remove_tray_icon(&mut self, id: &str) {
-        if let Some(tray) = self.tray_icons.remove(id) {
-            self.tray_id_by_icon_id.remove(tray.id());
+        self.tray.remove_remote_icon(id);
+    }
+
+    fn ensure_manager_tray(&mut self) {
+        if self.tray.has_manager() || self.tray.manager_attempted() {
+            return;
+        }
+        let state = self.manager_menu_state();
+        self.tray.ensure_manager(|| state);
+        if self.tray.has_manager() {
+            self.manager_menu_dirty = false;
         }
     }
 
-    #[cfg(not(windows))]
-    fn remove_tray_icon(&mut self, _id: &str) {}
+    fn refresh_manager_menu_if_dirty(&mut self) {
+        if !self.manager_menu_dirty || !self.tray.has_manager() {
+            return;
+        }
+        let state = self.manager_menu_state();
+        self.tray.update_manager_menu(&state);
+        self.manager_menu_dirty = false;
+    }
 
-    #[cfg(windows)]
-    fn poll_tray_events(&mut self) {
-        while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            if let tray_icon::TrayIconEvent::Click {
-                id,
-                button: tray_icon::MouseButton::Left,
-                button_state: tray_icon::MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                if let Some(remote_tray_id) = self.tray_id_by_icon_id.get(&id).cloned() {
+    fn poll_tray_commands(&mut self, event_loop: &ActiveEventLoop) {
+        for cmd in self.tray.poll_commands() {
+            match cmd {
+                TrayCommand::ActivateRemoteTray(remote_tray_id) => {
                     tracing::info!("tray left-click -> C2S::TrayActivate '{remote_tray_id}'");
                     self.conn.send_reliable(C2S::TrayActivate {
                         id: remote_tray_id,
                         x: 0,
                         y: 0,
                     });
-                    // Also unminimize & focus the main local window immediately.
                     if let Some((&win_id, _)) = self
                         .meta_by_remote
                         .iter()
@@ -1342,257 +1269,71 @@ impl SeamApp {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn poll_tray_events(&mut self) {}
-
-    #[cfg(windows)]
-    fn ensure_manager_tray(&mut self) {
-        if self.manager_tray.is_some() {
-            return;
-        }
-        let icon = match build_seam_manager_icon() {
-            Ok(i) => i,
-            Err(e) => {
-                tracing::warn!("failed building Seam manager tray icon: {e}");
-                return;
-            }
-        };
-        let (menu, actions) = self.build_manager_menu();
-        let tooltip = format!("Seam — {}", self.connect_cfg.display_target());
-        match tray_icon::TrayIconBuilder::new()
-            .with_icon(icon)
-            .with_tooltip(tooltip)
-            .with_menu(Box::new(menu))
-            .build()
-        {
-            Ok(tray) => {
-                self.manager_tray = Some(tray);
-                self.manager_menu_actions = actions;
-                self.manager_menu_dirty = false;
-                tracing::info!("initialized Seam Session Manager tray icon");
-            }
-            Err(e) => {
-                tracing::warn!("failed creating Seam manager tray icon: {e}");
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn ensure_manager_tray(&mut self) {}
-
-    #[cfg(windows)]
-    fn build_manager_menu(
-        &self,
-    ) -> (
-        tray_icon::menu::Menu,
-        HashMap<tray_icon::menu::MenuId, ManagerMenuAction>,
-    ) {
-        use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-
-        let menu = Menu::new();
-        let mut actions = HashMap::new();
-
-        let status_label = if self.disconnected {
-            format!("Seam · Reconnecting ({})...", self.connect_cfg.display_target())
-        } else {
-            format!("Seam · Connected ({})", self.connect_cfg.display_target())
-        };
-        let status_item = MenuItem::new(status_label, false, None);
-        let _ = menu.append(&status_item);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-
-        // Running remote applications (grouped by app_id / title).
-        let groups = group_running_apps(&self.meta_by_remote, &self.hidden_windows);
-        if groups.is_empty() {
-            let empty_item = MenuItem::new("No running remote apps", false, None);
-            let _ = menu.append(&empty_item);
-        } else {
-            for group in groups {
-                let sub_label = if group.win_ids.len() > 1 {
-                    format!(
-                        "{} ({}){}",
-                        group.label,
-                        group.win_ids.len(),
-                        if group.any_visible { "" } else { " [Hidden]" }
-                    )
-                } else if group.any_visible {
-                    group.label.clone()
-                } else {
-                    format!("{} [Hidden]", group.label)
-                };
-                let sub = Submenu::new(sub_label, true);
-
-                let vis_item = CheckMenuItem::new("Show Window", true, group.any_visible, None);
-                actions.insert(
-                    vis_item.id().clone(),
-                    ManagerMenuAction::ToggleAppVisible(group.win_ids.clone()),
-                );
-                let _ = sub.append(&vis_item);
-
-                let front_item = MenuItem::new("Bring to Front", true, None);
-                actions.insert(
-                    front_item.id().clone(),
-                    ManagerMenuAction::BringAppFront(group.win_ids.clone()),
-                );
-                let _ = sub.append(&front_item);
-
-                let _ = sub.append(&PredefinedMenuItem::separator());
-
-                let close_item = MenuItem::new("Close App", true, None);
-                actions.insert(
-                    close_item.id().clone(),
-                    ManagerMenuAction::CloseApp(group.win_ids.clone()),
-                );
-                let _ = sub.append(&close_item);
-
-                let force_item = MenuItem::new("Force Quit", true, None);
-                actions.insert(
-                    force_item.id().clone(),
-                    ManagerMenuAction::ForceQuitApp(group.win_ids),
-                );
-                let _ = sub.append(&force_item);
-
-                let _ = menu.append(&sub);
-            }
-        }
-
-        let _ = menu.append(&PredefinedMenuItem::separator());
-
-        // Remote `.desktop` application launcher submenu.
-        let launch_sub = Submenu::new("Launch Remote App", !self.disconnected);
-        if self.remote_apps.is_empty() {
-            let none_item = MenuItem::new("(No .desktop apps discovered)", false, None);
-            let _ = launch_sub.append(&none_item);
-        } else {
-            for app in &self.remote_apps {
-                let item = MenuItem::new(&app.name, !self.disconnected, None);
-                actions.insert(
-                    item.id().clone(),
-                    ManagerMenuAction::LaunchApp(app.id.clone()),
-                );
-                let _ = launch_sub.append(&item);
-            }
-        }
-        let _ = launch_sub.append(&PredefinedMenuItem::separator());
-        let refresh_item = MenuItem::new("Refresh App List", !self.disconnected, None);
-        actions.insert(refresh_item.id().clone(), ManagerMenuAction::RefreshApps);
-        let _ = launch_sub.append(&refresh_item);
-        let _ = menu.append(&launch_sub);
-
-        // Link routing preference.
-        let url_item = CheckMenuItem::new("Open Links Locally", true, self.local_url_open, None);
-        actions.insert(url_item.id().clone(), ManagerMenuAction::ToggleLocalUrlOpen);
-        let _ = menu.append(&url_item);
-
-        let _ = menu.append(&PredefinedMenuItem::separator());
-
-        // Global session controls.
-        let show_all = MenuItem::new("Show All Windows", !self.disconnected, None);
-        actions.insert(show_all.id().clone(), ManagerMenuAction::ShowAll);
-        let _ = menu.append(&show_all);
-
-        let hide_all = MenuItem::new("Hide All Windows", !self.disconnected, None);
-        actions.insert(hide_all.id().clone(), ManagerMenuAction::HideAll);
-        let _ = menu.append(&hide_all);
-
-        let reconnect = MenuItem::new("Reconnect", true, None);
-        actions.insert(reconnect.id().clone(), ManagerMenuAction::Reconnect);
-        let _ = menu.append(&reconnect);
-
-        let _ = menu.append(&PredefinedMenuItem::separator());
-
-        let quit = MenuItem::new("Quit Seam Client", true, None);
-        actions.insert(quit.id().clone(), ManagerMenuAction::QuitClient);
-        let _ = menu.append(&quit);
-
-        (menu, actions)
-    }
-
-    #[cfg(windows)]
-    fn refresh_manager_menu_if_dirty(&mut self) {
-        if !self.manager_menu_dirty {
-            return;
-        }
-        let Some(tray) = self.manager_tray.as_ref() else {
-            return;
-        };
-        let (menu, actions) = self.build_manager_menu();
-        tray.set_menu(Some(Box::new(menu)));
-        self.manager_menu_actions = actions;
-        self.manager_menu_dirty = false;
-    }
-
-    #[cfg(not(windows))]
-    fn refresh_manager_menu_if_dirty(&mut self) {}
-
-    #[cfg(windows)]
-    fn poll_manager_menu_events(&mut self, event_loop: &ActiveEventLoop) {
-        while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            let Some(action) = self.manager_menu_actions.get(&ev.id).cloned() else {
-                continue;
-            };
-            match action {
-                ManagerMenuAction::ToggleAppVisible(win_ids) => {
-                    let any_visible = win_ids.iter().any(|id| !self.hidden_windows.contains(id));
-                    for wid in win_ids {
-                        self.set_window_hidden(wid, any_visible);
+                TrayCommand::ManagerAction(action) => match action {
+                    ManagerMenuAction::ToggleAppVisible(win_ids) => {
+                        let any_visible =
+                            win_ids.iter().any(|id| !self.hidden_windows.contains(id));
+                        for wid in win_ids {
+                            self.set_window_hidden(wid, any_visible);
+                        }
                     }
-                }
-                ManagerMenuAction::BringAppFront(win_ids) => {
-                    for wid in win_ids {
-                        self.bring_window_to_front(wid);
+                    ManagerMenuAction::BringAppFront(win_ids) => {
+                        for wid in win_ids {
+                            self.bring_window_to_front(wid);
+                        }
                     }
-                }
-                ManagerMenuAction::CloseApp(win_ids) => {
-                    for wid in win_ids {
-                        self.conn.send_reliable(C2S::WindowClose { win_id: wid });
+                    ManagerMenuAction::CloseApp(win_ids) => {
+                        for wid in win_ids {
+                            self.conn.send_reliable(C2S::WindowClose { win_id: wid });
+                        }
                     }
-                }
-                ManagerMenuAction::ForceQuitApp(win_ids) => {
-                    for wid in win_ids {
-                        self.conn
-                            .send_reliable(C2S::WindowForceClose { win_id: wid });
+                    ManagerMenuAction::ForceQuitApp(win_ids) => {
+                        for wid in win_ids {
+                            self.conn
+                                .send_reliable(C2S::WindowForceClose { win_id: wid });
+                        }
                     }
-                }
-                ManagerMenuAction::LaunchApp(app_id) => {
-                    tracing::info!("launching remote app via Seam tray: {app_id}");
-                    self.conn.send_reliable(C2S::LaunchApp { id: app_id });
-                }
-                ManagerMenuAction::RefreshApps => {
-                    self.conn.send_reliable(C2S::RequestAppList);
-                }
-                ManagerMenuAction::ToggleLocalUrlOpen => {
-                    self.local_url_open = !self.local_url_open;
-                    tracing::info!("local URL opening toggled -> {}", self.local_url_open);
-                    self.conn.send_reliable(C2S::SetUrlForwarding {
-                        enabled: self.local_url_open,
-                    });
-                    self.mark_manager_menu_dirty();
-                }
-                ManagerMenuAction::ShowAll => {
-                    self.show_all_windows();
-                }
-                ManagerMenuAction::HideAll => {
-                    self.hide_all_windows();
-                }
-                ManagerMenuAction::Reconnect => {
-                    self.force_reconnect_now();
-                }
-                ManagerMenuAction::QuitClient => {
-                    tracing::info!("Quit Seam Client selected from tray");
-                    event_loop.exit();
-                    return;
-                }
+                    ManagerMenuAction::LaunchApp(app_id) => {
+                        tracing::info!("launching remote app via wlcast tray: {app_id}");
+                        self.conn.send_reliable(C2S::LaunchApp { id: app_id });
+                    }
+                    ManagerMenuAction::RefreshApps => {
+                        self.conn.send_reliable(C2S::RequestAppList);
+                    }
+                    ManagerMenuAction::ToggleLocalUrlOpen => {
+                        self.local_url_open = !self.local_url_open;
+                        tracing::info!("local URL opening toggled -> {}", self.local_url_open);
+                        self.conn.send_reliable(C2S::SetUrlForwarding {
+                            enabled: self.local_url_open,
+                        });
+                        self.mark_manager_menu_dirty();
+                    }
+                    ManagerMenuAction::ToggleSwapSuperCtrl => {
+                        self.ui_cfg.swap_super_ctrl = !self.ui_cfg.swap_super_ctrl;
+                        tracing::info!(
+                            "Cmd<->Ctrl swap toggled -> {}",
+                            self.ui_cfg.swap_super_ctrl
+                        );
+                        self.mark_manager_menu_dirty();
+                    }
+                    ManagerMenuAction::ShowAll => {
+                        self.show_all_windows();
+                    }
+                    ManagerMenuAction::HideAll => {
+                        self.hide_all_windows();
+                    }
+                    ManagerMenuAction::Reconnect => {
+                        self.force_reconnect_now();
+                    }
+                    ManagerMenuAction::QuitClient => {
+                        tracing::info!("Quit wlcast selected from tray");
+                        event_loop.exit();
+                        return;
+                    }
+                },
             }
         }
     }
-
-    #[cfg(not(windows))]
-    fn poll_manager_menu_events(&mut self, _event_loop: &ActiveEventLoop) {}
 
     fn window_needs_resize(win: &Window, target: Size) -> bool {
         let scale = win.scale_factor();
@@ -1670,7 +1411,7 @@ impl ApplicationHandler for SeamApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.ensure_manager_tray();
         self.drain_network(event_loop);
-        self.poll_manager_menu_events(event_loop);
+        self.poll_tray_commands(event_loop);
         self.refresh_manager_menu_if_dirty();
         if let Some(deadline) = self.empty_exit_at {
             if Instant::now() >= deadline {
@@ -2506,60 +2247,6 @@ fn open_url_locally(url: &str) -> Result<(), String> {
         let _ = url;
         Err("unsupported platform".into())
     }
-}
-
-/// Programmatic 32x32 Seam badge icon (teal rounded square with a crisp white 'S' seam curve).
-#[cfg(windows)]
-fn build_seam_manager_icon() -> Result<tray_icon::Icon, String> {
-    const W: usize = 32;
-    const H: usize = 32;
-    let mut rgba = vec![0u8; W * H * 4];
-    for y in 0..H {
-        for x in 0..W {
-            let idx = (y * W + x) * 4;
-            // Rounded square mask (radius 6px).
-            let dx = if x < 6 {
-                6 - x
-            } else if x >= W - 6 {
-                x - (W - 7)
-            } else {
-                0
-            };
-            let dy = if y < 6 {
-                6 - y
-            } else if y >= H - 6 {
-                y - (H - 7)
-            } else {
-                0
-            };
-            if dx * dx + dy * dy > 36 {
-                continue;
-            }
-            // Subtle teal-to-indigo gradient background.
-            let t = (x + y) as f32 / (W + H - 2) as f32;
-            let mut r = (24.0 + 30.0 * t) as u8;
-            let mut g = (148.0 - 38.0 * t) as u8;
-            let mut b = (196.0 + 28.0 * t) as u8;
-
-            // Crisp white horizontal bars forming a stylized 'S' glyph.
-            let in_s = ((7..=10).contains(&y) && (9..=22).contains(&x))
-                || ((14..=17).contains(&y) && (9..=22).contains(&x))
-                || ((21..=24).contains(&y) && (9..=22).contains(&x))
-                || ((9..=16).contains(&y) && (9..=12).contains(&x))
-                || ((16..=23).contains(&y) && (19..=22).contains(&x));
-            if in_s {
-                r = 255;
-                g = 255;
-                b = 255;
-            }
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = 255;
-        }
-    }
-    tray_icon::Icon::from_rgba(rgba, W as u32, H as u32)
-        .map_err(|e| format!("tray_icon::Icon::from_rgba failed: {e}"))
 }
 
 #[cfg(test)]
