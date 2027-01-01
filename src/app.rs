@@ -1344,27 +1344,17 @@ impl SeamApp {
                 })
                 .map(|m| m.win_id)
                 .collect();
-            if matched_wins.is_empty() {
-                let all_toplevels: Vec<u32> = self
-                    .meta_by_remote
-                    .values()
-                    .filter(|m| m.kind == WindowKind::Toplevel)
-                    .map(|m| m.win_id)
-                    .collect();
-                if all_toplevels.len() == 1 {
-                    matched_wins = all_toplevels;
-                }
-            }
-            matched_wins.sort_unstable();
+            // 1. Prefer open toplevels matching `app_name`.
             if !matched_wins.is_empty() {
+                matched_wins.sort_unstable();
                 for wid in matched_wins {
                     self.bring_window_to_front(wid);
                 }
                 continue;
             }
-            // No matching open toplevel (e.g. app was minimized/closed to tray):
-            // activate its remote tray icon so the app restores its window.
-            let tray_id = self
+            // 2. Next, check remote tray icons matching `app_name` (e.g. an app minimized
+            //    or closed to the tray while another unrelated app has an open window).
+            let matched_tray = self
                 .remote_tray_labels
                 .iter()
                 .find(|(id, (title, tooltip))| {
@@ -1379,17 +1369,27 @@ impl SeamApp {
                             && (needle.contains(&tip_l) || tip_l.contains(&needle)))
                         || id_l.contains(&needle)
                 })
-                .map(|(id, _)| id.clone())
-                .or_else(|| {
-                    if self.remote_tray_labels.len() == 1 {
-                        self.remote_tray_labels.keys().next().cloned()
-                    } else {
-                        None
-                    }
-                });
-            if let Some(id) = tray_id {
+                .map(|(id, _)| id.clone());
+            if let Some(id) = matched_tray {
                 tracing::info!("notification click -> C2S::TrayActivate '{id}'");
                 self.conn.send_reliable(C2S::TrayActivate { id, x: 0, y: 0 });
+                continue;
+            }
+            // 3. Fallback when neither name matched: if there is a single open toplevel
+            //    or a single remote tray icon in the session, wake it.
+            let all_toplevels: Vec<u32> = self
+                .meta_by_remote
+                .values()
+                .filter(|m| m.kind == WindowKind::Toplevel)
+                .map(|m| m.win_id)
+                .collect();
+            if all_toplevels.len() == 1 {
+                self.bring_window_to_front(all_toplevels[0]);
+            } else if self.remote_tray_labels.len() == 1 {
+                if let Some(id) = self.remote_tray_labels.keys().next().cloned() {
+                    tracing::info!("notification click fallback -> C2S::TrayActivate '{id}'");
+                    self.conn.send_reliable(C2S::TrayActivate { id, x: 0, y: 0 });
+                }
             }
         }
     }
