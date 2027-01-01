@@ -170,8 +170,6 @@ struct SeamApp {
     /// Debounced auto-exit deadline when both local windows and local tray icons reach zero.
     empty_exit_at: Option<Instant>,
     tray: PlatformTray,
-    /// Metadata (`(title, tooltip)`) for active remote SNI tray icons, keyed by remote tray ID.
-    remote_tray_meta: HashMap<String, (String, String)>,
     manager_menu_dirty: bool,
 }
 
@@ -247,7 +245,6 @@ impl SeamApp {
             had_remote_surface: false,
             empty_exit_at: None,
             tray: PlatformTray::new(),
-            remote_tray_meta: HashMap::new(),
             manager_menu_dirty: true,
         }
     }
@@ -741,6 +738,9 @@ impl SeamApp {
                 self.remove_tray_icon(&id);
                 self.update_empty_exit_deadline();
             }
+            S2C::TrayMenuUpdate { id, items } => {
+                self.tray.update_remote_menu(&id, items);
+            }
             S2C::ImeState {
                 win_id,
                 enabled,
@@ -1216,7 +1216,6 @@ impl SeamApp {
         self.had_remote_surface = false;
         self.empty_exit_at = None;
         self.tray.clear_remote_icons();
-        self.remote_tray_meta.clear();
         self.disconnected = true;
         self.reconnect_attempt = 1;
         self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
@@ -1279,14 +1278,11 @@ impl SeamApp {
         icon_h: u16,
         icon_rgba: Vec<u8>,
     ) {
-        self.remote_tray_meta
-            .insert(id.clone(), (title.clone(), tooltip.clone()));
         self.tray
             .upsert_remote_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
     }
 
     fn remove_tray_icon(&mut self, id: &str) {
-        self.remote_tray_meta.remove(id);
         self.tray.remove_remote_icon(id);
     }
 
@@ -1310,58 +1306,23 @@ impl SeamApp {
         self.manager_menu_dirty = false;
     }
 
-    fn matching_remote_tray_windows(&self, remote_tray_id: &str) -> Vec<u32> {
-        match_remote_tray_windows(
-            &self.meta_by_remote,
-            remote_tray_id,
-            self.remote_tray_meta.get(remote_tray_id),
-        )
-    }
-
     fn poll_tray_commands(&mut self, event_loop: &ActiveEventLoop) {
         for cmd in self.tray.poll_commands() {
             match cmd {
                 TrayCommand::ActivateRemoteTray(remote_tray_id) => {
-                    tracing::info!("tray activate -> C2S::TrayActivate '{remote_tray_id}'");
-                    let win_ids = self.matching_remote_tray_windows(&remote_tray_id);
+                    tracing::info!("tray left-click -> C2S::TrayActivate '{remote_tray_id}'");
                     self.conn.send_reliable(C2S::TrayActivate {
                         id: remote_tray_id,
                         x: 0,
                         y: 0,
                     });
-                    for wid in win_ids {
-                        self.bring_window_to_front(wid);
-                    }
                 }
-                TrayCommand::ToggleRemoteTrayVisible(remote_tray_id) => {
-                    let win_ids = self.matching_remote_tray_windows(&remote_tray_id);
-                    if win_ids.is_empty() {
-                        // The tray app has no open local toplevels (e.g. minimized to tray):
-                        // ask the remote tray icon to activate instead of touching other apps.
-                        self.conn.send_reliable(C2S::TrayActivate {
-                            id: remote_tray_id,
-                            x: 0,
-                            y: 0,
-                        });
-                    } else {
-                        let any_visible =
-                            win_ids.iter().any(|id| !self.hidden_windows.contains(id));
-                        for wid in win_ids {
-                            self.set_window_hidden(wid, any_visible);
-                        }
-                    }
-                }
-                TrayCommand::CloseRemoteTrayApp(remote_tray_id) => {
-                    let win_ids = self.matching_remote_tray_windows(&remote_tray_id);
-                    if win_ids.is_empty() {
-                        tracing::info!(
-                            "no matching open toplevel windows for remote tray '{remote_tray_id}'; skipping close"
-                        );
-                    } else {
-                        for wid in win_ids {
-                            self.conn.send_reliable(C2S::WindowClose { win_id: wid });
-                        }
-                    }
+                TrayCommand::RemoteTrayMenuClick { id, item_id } => {
+                    tracing::info!(
+                        "tray menu click -> C2S::TrayMenuClick '{id}' item_id={item_id}"
+                    );
+                    self.conn
+                        .send_reliable(C2S::TrayMenuClick { id, item_id });
                 }
                 TrayCommand::ManagerAction(action) => match action {
                     ManagerMenuAction::ToggleAppVisible(win_ids) => {
@@ -2008,45 +1969,6 @@ fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
         _ => return None,
     };
     Some((w, h, rgba))
-}
-
-/// Match open toplevel windows belonging to a remote system tray icon by checking the
-/// tray ID as well as its stored human-readable `title` and `tooltip`. Never falls back
-/// to unrelated apps' windows when no match is found.
-fn match_remote_tray_windows(
-    metas: &HashMap<u32, WindowMeta>,
-    remote_tray_id: &str,
-    tray_meta: Option<&(String, String)>,
-) -> Vec<u32> {
-    let mut needles: Vec<String> = Vec::with_capacity(3);
-    for raw in [
-        remote_tray_id,
-        tray_meta.map(|(t, _)| t.as_str()).unwrap_or(""),
-        tray_meta.map(|(_, tip)| tip.as_str()).unwrap_or(""),
-    ] {
-        let trimmed = raw.trim().to_lowercase();
-        if trimmed.chars().count() >= 2 && !needles.contains(&trimmed) {
-            needles.push(trimmed);
-        }
-    }
-    if needles.is_empty() {
-        return Vec::new();
-    }
-    let mut matched: Vec<u32> = metas
-        .iter()
-        .filter(|(_, m)| m.kind == WindowKind::Toplevel)
-        .filter(|(_, m)| {
-            let app = m.app_id.trim().to_lowercase();
-            let title = m.title.trim().to_lowercase();
-            needles.iter().any(|needle| {
-                (!app.is_empty() && (needle.contains(&app) || app.contains(needle)))
-                    || (!title.is_empty() && (needle.contains(&title) || title.contains(needle)))
-            })
-        })
-        .map(|(&wid, _)| wid)
-        .collect();
-    matched.sort_unstable();
-    matched
 }
 
 /// Compute a centered (with gentle cascade) initial physical position on a monitor
@@ -2743,68 +2665,6 @@ mod tests {
         assert_eq!(buf[2], 0);
         assert_eq!(buf[3], 0);
         assert_eq!(String::from_utf16(&buf[..2]).unwrap(), "AB");
-    }
-
-    #[test]
-    fn match_remote_tray_windows_uses_tray_metadata_and_never_falls_back_to_unrelated_apps() {
-        let mut metas = HashMap::new();
-        metas.insert(
-            10,
-            WindowMeta {
-                win_id: 10,
-                parent_id: None,
-                kind: WindowKind::Toplevel,
-                title: "WeChat".into(),
-                app_id: "wechat".into(),
-                w: 800,
-                h: 600,
-                rel_x: 0,
-                rel_y: 0,
-                scale: 1.0,
-                decorated: false,
-                accept_focus: true,
-                input_region: None,
-            },
-        );
-        metas.insert(
-            20,
-            WindowMeta {
-                win_id: 20,
-                parent_id: None,
-                kind: WindowKind::Toplevel,
-                title: "Chromium".into(),
-                app_id: "chromium".into(),
-                w: 1200,
-                h: 800,
-                rel_x: 0,
-                rel_y: 0,
-                scale: 1.0,
-                decorated: true,
-                accept_focus: true,
-                input_region: None,
-            },
-        );
-
-        // Opaque D-Bus SNI ID matches WeChat via its stored title/tooltip, not Chromium.
-        let wechat_tray = ("WeChat".to_string(), "微信".to_string());
-        assert_eq!(
-            match_remote_tray_windows(&metas, ":1.42/StatusNotifierItem", Some(&wechat_tray)),
-            vec![10]
-        );
-
-        // Unmatched tray ID with multiple running apps returns empty (never all toplevels).
-        let slack_tray = ("Slack".to_string(), "Slack".to_string());
-        assert!(
-            match_remote_tray_windows(&metas, ":1.99/StatusNotifierItem", Some(&slack_tray))
-                .is_empty()
-        );
-
-        // Minimized-to-tray app (0 open windows) while another app is open returns empty.
-        metas.remove(&10);
-        assert!(
-            match_remote_tray_windows(&metas, ":1.42/StatusNotifierItem", Some(&wechat_tray))
-                .is_empty()
-        );
     }
 }
 
