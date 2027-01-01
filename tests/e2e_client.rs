@@ -172,6 +172,16 @@ mod linux_gui_e2e {
         fn new(child: Child) -> Self {
             Self(Some(child))
         }
+        fn take_stderr_string(&mut self) -> String {
+            use std::io::Read;
+            let mut s = String::new();
+            if let Some(child) = self.0.as_mut() {
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = err.read_to_string(&mut s);
+                }
+            }
+            s
+        }
     }
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -434,7 +444,8 @@ mod linux_gui_e2e {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline && !verified_cyan_pixels {
             if let Ok(Some(status)) = client_guard.0.as_mut().unwrap().try_wait() {
-                panic!("wlcast exited prematurely with status {status}");
+                let stderr = client_guard.take_stderr_string();
+                panic!("wlcast exited prematurely with status {status}\n--- wlcast stderr ---\n{stderr}");
             }
             if found_window.is_none() {
                 found_window = find_mapped_window_by_title(&xconn, root, "Wlcast GUI E2E");
