@@ -3,6 +3,24 @@ use winit::keyboard::KeyCode;
 /// Map `winit::keyboard::KeyCode` to standard Linux evdev keycode (`<linux/input-event-codes.h>`).
 /// X11 keycodes on Linux/Xvfb/Xwayland using the standard evdev keymap are `evdev_code + 8`.
 pub fn winit_keycode_to_evdev(code: KeyCode) -> Option<u32> {
+    winit_keycode_to_evdev_mapped(code, false)
+}
+
+/// Map `winit::keyboard::KeyCode` to Linux evdev keycode, optionally swapping
+/// Super (Cmd) and Control so macOS shortcuts (`Cmd+C/V/A/Z/W/...`) work
+/// natively inside remote Linux applications while `Control` still reaches Linux Super.
+pub fn winit_keycode_to_evdev_mapped(code: KeyCode, swap_super_ctrl: bool) -> Option<u32> {
+    let code = if swap_super_ctrl {
+        match code {
+            KeyCode::SuperLeft => KeyCode::ControlLeft,
+            KeyCode::SuperRight => KeyCode::ControlRight,
+            KeyCode::ControlLeft => KeyCode::SuperLeft,
+            KeyCode::ControlRight => KeyCode::SuperRight,
+            other => other,
+        }
+    } else {
+        code
+    };
     let ev = match code {
         KeyCode::Escape => 1,
         KeyCode::Digit1 => 2,
@@ -109,4 +127,39 @@ pub fn winit_keycode_to_evdev(code: KeyCode) -> Option<u32> {
         _ => return None,
     };
     Some(ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_mapping_preserves_ctrl_and_super() {
+        assert_eq!(winit_keycode_to_evdev(KeyCode::ControlLeft), Some(29));
+        assert_eq!(winit_keycode_to_evdev(KeyCode::ControlRight), Some(97));
+        assert_eq!(winit_keycode_to_evdev(KeyCode::SuperLeft), Some(125));
+        assert_eq!(winit_keycode_to_evdev(KeyCode::SuperRight), Some(126));
+        assert_eq!(winit_keycode_to_evdev(KeyCode::KeyC), Some(46));
+    }
+
+    #[test]
+    fn swap_super_ctrl_maps_cmd_to_linux_ctrl_and_ctrl_to_super() {
+        assert_eq!(
+            winit_keycode_to_evdev_mapped(KeyCode::SuperLeft, true),
+            Some(29)
+        );
+        assert_eq!(
+            winit_keycode_to_evdev_mapped(KeyCode::SuperRight, true),
+            Some(97)
+        );
+        assert_eq!(
+            winit_keycode_to_evdev_mapped(KeyCode::ControlLeft, true),
+            Some(125)
+        );
+        assert_eq!(
+            winit_keycode_to_evdev_mapped(KeyCode::ControlRight, true),
+            Some(126)
+        );
+        assert_eq!(winit_keycode_to_evdev_mapped(KeyCode::KeyV, true), Some(47));
+    }
 }
