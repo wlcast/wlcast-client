@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=wlcast
+GenericName=Remote Wayland/X11 Window Client
+Comment=Stream remote Linux application windows natively over WebRTC or iroh QUIC
+Exec=wlcast %u
+Icon=wlcast
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupNotify=false
+StartupWMClass=wlcast

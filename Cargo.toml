@@ -9,6 +9,10 @@ description = "Cross-platform desktop client for wlcast (winit/wgpu/softbuffer, 
 name = "wlcast"
 path = "src/main.rs"
 
+[[bin]]
+name = "wlcast-gui"
+path = "src/bin/wlcast-gui.rs"
+
 [features]
 default = ["gpu"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
