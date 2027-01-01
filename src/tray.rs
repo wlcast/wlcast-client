@@ -26,7 +26,7 @@ pub struct ManagerMenuState {
 }
 
 /// Action triggered by clicking an item in the wlcast Session Manager tray menu.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagerMenuAction {
     ToggleAppVisible(Vec<u32>),
     BringAppFront(Vec<u32>),
@@ -43,9 +43,10 @@ pub enum ManagerMenuAction {
 }
 
 /// Unified tray event drained by the `winit` main loop.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     ActivateRemoteTray(String),
+    RemoteTrayMenuClick { id: String, item_id: i32 },
     ManagerAction(ManagerMenuAction),
 }
 
@@ -150,6 +151,9 @@ mod imp {
     pub struct PlatformTray {
         remote_icons: HashMap<String, tray_icon::TrayIcon>,
         remote_id_by_icon_id: HashMap<tray_icon::TrayIconId, String>,
+        remote_menus: HashMap<String, Vec<wlcast_proto::TrayMenuItem>>,
+        remote_menu_actions: HashMap<tray_icon::menu::MenuId, (String, i32)>,
+        remote_menu_ids: HashMap<String, Vec<tray_icon::menu::MenuId>>,
         manager_tray: Option<tray_icon::TrayIcon>,
         manager_attempted: bool,
         manager_menu_actions: HashMap<tray_icon::menu::MenuId, ManagerMenuAction>,
@@ -160,6 +164,9 @@ mod imp {
             Self {
                 remote_icons: HashMap::new(),
                 remote_id_by_icon_id: HashMap::new(),
+                remote_menus: HashMap::new(),
+                remote_menu_actions: HashMap::new(),
+                remote_menu_ids: HashMap::new(),
                 manager_tray: None,
                 manager_attempted: false,
                 manager_menu_actions: HashMap::new(),
@@ -240,13 +247,30 @@ mod imp {
                 let _ = existing.set_tooltip(Some(tip));
                 return;
             }
-            match tray_icon::TrayIconBuilder::new()
+            let mut builder = tray_icon::TrayIconBuilder::new()
                 .with_icon(icon)
                 .with_tooltip(tip)
-                .build()
-            {
+                .with_menu_on_left_click(false);
+            let mut pending_actions: Vec<(tray_icon::menu::MenuId, (String, i32))> = Vec::new();
+            if let Some(items) = self.remote_menus.get(&id) {
+                if !items.is_empty() {
+                    let (menu, actions) = build_native_remote_menu(&id, items);
+                    builder = builder.with_menu(Box::new(menu));
+                    pending_actions = actions;
+                }
+            }
+            match builder.build() {
                 Ok(tray) => {
                     tracing::info!("system tray icon created for remote SNI '{id}'");
+                    self.clear_remote_menu_bindings(&id);
+                    if !pending_actions.is_empty() {
+                        let mut ids = Vec::with_capacity(pending_actions.len());
+                        for (mid, target) in pending_actions {
+                            ids.push(mid.clone());
+                            self.remote_menu_actions.insert(mid, target);
+                        }
+                        self.remote_menu_ids.insert(id.clone(), ids);
+                    }
                     self.remote_id_by_icon_id
                         .insert(tray.id().clone(), id.clone());
                     self.remote_icons.insert(id, tray);
@@ -255,15 +279,50 @@ mod imp {
             }
         }
 
+        pub fn update_remote_menu(&mut self, id: &str, items: Vec<wlcast_proto::TrayMenuItem>) {
+            self.clear_remote_menu_bindings(id);
+            if items.is_empty() {
+                self.remote_menus.remove(id);
+                if let Some(tray) = self.remote_icons.get(id) {
+                    tray.set_menu(None);
+                }
+                return;
+            }
+            if let Some(tray) = self.remote_icons.get(id) {
+                let (menu, actions) = build_native_remote_menu(id, &items);
+                let mut ids = Vec::with_capacity(actions.len());
+                for (mid, target) in actions {
+                    ids.push(mid.clone());
+                    self.remote_menu_actions.insert(mid, target);
+                }
+                self.remote_menu_ids.insert(id.to_string(), ids);
+                tray.set_menu(Some(Box::new(menu)));
+            }
+            self.remote_menus.insert(id.to_string(), items);
+        }
+
+        fn clear_remote_menu_bindings(&mut self, id: &str) {
+            if let Some(mids) = self.remote_menu_ids.remove(id) {
+                for mid in mids {
+                    self.remote_menu_actions.remove(&mid);
+                }
+            }
+        }
+
         pub fn remove_remote_icon(&mut self, id: &str) {
             if let Some(tray) = self.remote_icons.remove(id) {
                 self.remote_id_by_icon_id.remove(tray.id());
             }
+            self.remote_menus.remove(id);
+            self.clear_remote_menu_bindings(id);
         }
 
         pub fn clear_remote_icons(&mut self) {
             self.remote_icons.clear();
             self.remote_id_by_icon_id.clear();
+            self.remote_menus.clear();
+            self.remote_menu_actions.clear();
+            self.remote_menu_ids.clear();
         }
 
         pub fn poll_commands(&mut self) -> Vec<TrayCommand> {
@@ -284,10 +343,60 @@ mod imp {
             while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                 if let Some(action) = self.manager_menu_actions.get(&ev.id).cloned() {
                     out.push(TrayCommand::ManagerAction(action));
+                } else if let Some((remote_id, item_id)) = self.remote_menu_actions.get(&ev.id).cloned() {
+                    out.push(TrayCommand::RemoteTrayMenuClick {
+                        id: remote_id,
+                        item_id,
+                    });
                 }
             }
             out
         }
+    }
+
+    fn append_native_menu_items(
+        remote_id: &str,
+        items: &[wlcast_proto::TrayMenuItem],
+        actions: &mut Vec<(tray_icon::menu::MenuId, (String, i32))>,
+        append: &mut dyn FnMut(&dyn tray_icon::menu::IsMenuItem),
+    ) {
+        use tray_icon::menu::{CheckMenuItem, MenuItem, PredefinedMenuItem, Submenu};
+
+        for item in items {
+            if item.is_separator {
+                let sep = PredefinedMenuItem::separator();
+                append(&sep);
+            } else if !item.children.is_empty() {
+                let sub = Submenu::new(&item.label, item.enabled);
+                append_native_menu_items(remote_id, &item.children, actions, &mut |child| {
+                    let _ = sub.append(child);
+                });
+                append(&sub);
+            } else if let Some(checked) = item.checked {
+                let ci = CheckMenuItem::new(&item.label, item.enabled, checked, None);
+                actions.push((ci.id().clone(), (remote_id.to_string(), item.id)));
+                append(&ci);
+            } else {
+                let mi = MenuItem::new(&item.label, item.enabled, None);
+                actions.push((mi.id().clone(), (remote_id.to_string(), item.id)));
+                append(&mi);
+            }
+        }
+    }
+
+    fn build_native_remote_menu(
+        remote_id: &str,
+        items: &[wlcast_proto::TrayMenuItem],
+    ) -> (
+        tray_icon::menu::Menu,
+        Vec<(tray_icon::menu::MenuId, (String, i32))>,
+    ) {
+        let menu = tray_icon::menu::Menu::new();
+        let mut actions = Vec::new();
+        append_native_menu_items(remote_id, items, &mut actions, &mut |child| {
+            let _ = menu.append(child);
+        });
+        (menu, actions)
     }
 
     fn build_tray_icon_menu(
@@ -622,7 +731,53 @@ mod imp {
         title: String,
         tooltip: String,
         icon: ksni::Icon,
+        menu_items: Vec<wlcast_proto::TrayMenuItem>,
         tx: mpsc::Sender<TrayCommand>,
+    }
+
+    fn convert_ksni_menu(items: &[wlcast_proto::TrayMenuItem]) -> Vec<MenuItem<RemoteSniTray>> {
+        items
+            .iter()
+            .map(|item| {
+                if item.is_separator {
+                    MenuItem::Separator
+                } else if !item.children.is_empty() {
+                    MenuItem::SubMenu(SubMenu {
+                        label: item.label.clone(),
+                        enabled: item.enabled,
+                        submenu: convert_ksni_menu(&item.children),
+                        ..Default::default()
+                    })
+                } else if let Some(checked) = item.checked {
+                    let item_id = item.id;
+                    MenuItem::Checkmark(CheckmarkItem {
+                        label: item.label.clone(),
+                        enabled: item.enabled,
+                        checked,
+                        activate: Box::new(move |this: &mut RemoteSniTray| {
+                            let _ = this.tx.send(TrayCommand::RemoteTrayMenuClick {
+                                id: this.remote_id.clone(),
+                                item_id,
+                            });
+                        }),
+                        ..Default::default()
+                    })
+                } else {
+                    let item_id = item.id;
+                    MenuItem::Standard(StandardItem {
+                        label: item.label.clone(),
+                        enabled: item.enabled,
+                        activate: Box::new(move |this: &mut RemoteSniTray| {
+                            let _ = this.tx.send(TrayCommand::RemoteTrayMenuClick {
+                                id: this.remote_id.clone(),
+                                item_id,
+                            });
+                        }),
+                        ..Default::default()
+                    })
+                }
+            })
+            .collect()
     }
 
     impl ksni::Tray for RemoteSniTray {
@@ -653,15 +808,7 @@ mod imp {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            vec![MenuItem::Standard(StandardItem {
-                label: format!("Activate {}", self.title),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this
-                        .tx
-                        .send(TrayCommand::ActivateRemoteTray(this.remote_id.clone()));
-                }),
-                ..Default::default()
-            })]
+            convert_ksni_menu(&self.menu_items)
         }
     }
 
@@ -671,6 +818,7 @@ mod imp {
         manager: Option<Handle<ManagerSniTray>>,
         manager_attempted: bool,
         remote_icons: HashMap<String, Handle<RemoteSniTray>>,
+        remote_menus: HashMap<String, Vec<wlcast_proto::TrayMenuItem>>,
     }
 
     impl PlatformTray {
@@ -682,6 +830,7 @@ mod imp {
                 manager: None,
                 manager_attempted: false,
                 remote_icons: HashMap::new(),
+                remote_menus: HashMap::new(),
             }
         }
 
@@ -782,6 +931,7 @@ mod imp {
                 title: display_title,
                 tooltip,
                 icon,
+                menu_items: self.remote_menus.get(&id).cloned().unwrap_or_default(),
                 tx: self.tx.clone(),
             };
             match tray.spawn() {
@@ -795,16 +945,32 @@ mod imp {
             }
         }
 
+        pub fn update_remote_menu(&mut self, id: &str, items: Vec<wlcast_proto::TrayMenuItem>) {
+            if let Some(handle) = self.remote_icons.get(id) {
+                let next = items.clone();
+                handle.update(|tray| {
+                    tray.menu_items = next;
+                });
+            }
+            if items.is_empty() {
+                self.remote_menus.remove(id);
+            } else {
+                self.remote_menus.insert(id.to_string(), items);
+            }
+        }
+
         pub fn remove_remote_icon(&mut self, id: &str) {
             if let Some(handle) = self.remote_icons.remove(id) {
                 handle.shutdown();
             }
+            self.remote_menus.remove(id);
         }
 
         pub fn clear_remote_icons(&mut self) {
             for (_, handle) in self.remote_icons.drain() {
                 handle.shutdown();
             }
+            self.remote_menus.clear();
         }
 
         pub fn poll_commands(&mut self) -> Vec<TrayCommand> {
@@ -861,6 +1027,7 @@ mod imp {
             _icon_rgba: Vec<u8>,
         ) {
         }
+        pub fn update_remote_menu(&mut self, _id: &str, _items: Vec<wlcast_proto::TrayMenuItem>) {}
         pub fn remove_remote_icon(&mut self, _id: &str) {}
         pub fn clear_remote_icons(&mut self) {}
         pub fn poll_commands(&mut self) -> Vec<TrayCommand> {

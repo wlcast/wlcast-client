@@ -170,6 +170,11 @@ struct SeamApp {
     /// Debounced auto-exit deadline when both local windows and local tray icons reach zero.
     empty_exit_at: Option<Instant>,
     tray: PlatformTray,
+    /// Lightweight `(title, tooltip)` index of remote tray icons so clicking a desktop
+    /// notification can wake an app even when it is minimized to the system tray.
+    remote_tray_labels: HashMap<String, (String, String)>,
+    notif_click_tx: std::sync::mpsc::Sender<String>,
+    notif_click_rx: std::sync::mpsc::Receiver<String>,
     manager_menu_dirty: bool,
 }
 
@@ -205,6 +210,7 @@ impl SeamApp {
             }
         };
         let local_url_open = ui_cfg.local_url_open;
+        let (notif_click_tx, notif_click_rx) = std::sync::mpsc::channel();
         Self {
             conn,
             connect_cfg,
@@ -245,6 +251,9 @@ impl SeamApp {
             had_remote_surface: false,
             empty_exit_at: None,
             tray: PlatformTray::new(),
+            remote_tray_labels: HashMap::new(),
+            notif_click_tx,
+            notif_click_rx,
             manager_menu_dirty: true,
         }
     }
@@ -690,7 +699,12 @@ impl SeamApp {
                 body,
             } => {
                 tracing::info!("desktop notification [{app_name}] {summary}: {body}");
-                show_desktop_notification(&app_name, &summary, &body);
+                show_desktop_notification(
+                    &app_name,
+                    &summary,
+                    &body,
+                    self.notif_click_tx.clone(),
+                );
             }
             S2C::TrayUpdate {
                 id,
@@ -737,6 +751,9 @@ impl SeamApp {
             S2C::TrayRemove { id } => {
                 self.remove_tray_icon(&id);
                 self.update_empty_exit_deadline();
+            }
+            S2C::TrayMenuUpdate { id, items } => {
+                self.tray.update_remote_menu(&id, items);
             }
             S2C::ImeState {
                 win_id,
@@ -886,12 +903,65 @@ impl SeamApp {
         } else {
             Size::Logical(LogicalSize::new(logical_w as f64, logical_h as f64))
         };
-        let pos: Position = if let Some(pid) = meta.parent_id {
-            self.compute_popup_position(pid, meta.rel_x, meta.rel_y)
-        } else if native_px {
-            Position::Physical(PhysicalPosition::new(meta.rel_x, meta.rel_y))
+        let pos: Option<Position> = if let Some(pid) = meta.parent_id {
+            Some(self.compute_popup_position(pid, meta.rel_x, meta.rel_y))
+        } else if meta.rel_x != 0 || meta.rel_y != 0 {
+            if native_px {
+                Some(Position::Physical(PhysicalPosition::new(
+                    meta.rel_x, meta.rel_y,
+                )))
+            } else {
+                Some(Position::Logical(LogicalPosition::new(
+                    meta.rel_x as f64,
+                    meta.rel_y as f64,
+                )))
+            }
         } else {
-            Position::Logical(LogicalPosition::new(meta.rel_x as f64, meta.rel_y as f64))
+            // Wayland toplevels have no global desktop coordinates and report `(0, 0)`.
+            // Explicitly center + cascade on the active/primary monitor so windows (especially
+            // borderless `WS_POPUP` windows on Windows, which ignore `CW_USEDEFAULT`) do not
+            // pile up at the top-left corner `(0, 0)`.
+            let target_mon = self
+                .windows_by_remote
+                .values()
+                .find(|w| w.has_focus())
+                .and_then(|w| w.current_monitor())
+                .or_else(|| {
+                    self.windows_by_remote
+                        .values()
+                        .find_map(|w| w.current_monitor())
+                })
+                .or_else(|| event_loop.primary_monitor())
+                .or_else(|| event_loop.available_monitors().next());
+            target_mon.map(|mon| {
+                let mon_scale = mon.scale_factor();
+                let mon_pos = mon.position();
+                let mon_size = mon.size();
+                let (win_phys_w, win_phys_h) = if native_px {
+                    (meta.w.max(1) as u32, meta.h.max(1) as u32)
+                } else {
+                    (
+                        (logical_w as f64 * mon_scale).round().max(1.0) as u32,
+                        (logical_h as f64 * mon_scale).round().max(1.0) as u32,
+                    )
+                };
+                let existing_toplevels = self
+                    .meta_by_remote
+                    .values()
+                    .filter(|m| !is_transient_kind(m.kind))
+                    .count();
+                let (x, y) = compute_centered_toplevel_position(
+                    mon_pos.x,
+                    mon_pos.y,
+                    mon_size.width,
+                    mon_size.height,
+                    win_phys_w,
+                    win_phys_h,
+                    mon_scale,
+                    existing_toplevels,
+                );
+                Position::Physical(PhysicalPosition::new(x, y))
+            })
         };
         let start_hidden = if is_transient_overlay {
             meta.parent_id
@@ -902,8 +972,10 @@ impl SeamApp {
         let mut attrs = WindowAttributes::default()
             .with_title(meta.title.clone())
             .with_inner_size(initial_size)
-            .with_position(pos)
             .with_visible(!start_hidden);
+        if let Some(pos) = pos {
+            attrs = attrs.with_position(pos);
+        }
         if !is_transient_overlay {
             if let Some((iw, ih, rgba)) = self.window_icons.get(&meta.win_id) {
                 if let Ok(icon) =
@@ -1158,6 +1230,7 @@ impl SeamApp {
         self.had_remote_surface = false;
         self.empty_exit_at = None;
         self.tray.clear_remote_icons();
+        self.remote_tray_labels.clear();
         self.disconnected = true;
         self.reconnect_attempt = 1;
         self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
@@ -1220,11 +1293,14 @@ impl SeamApp {
         icon_h: u16,
         icon_rgba: Vec<u8>,
     ) {
+        self.remote_tray_labels
+            .insert(id.clone(), (title.clone(), tooltip.clone()));
         self.tray
             .upsert_remote_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
     }
 
     fn remove_tray_icon(&mut self, id: &str) {
+        self.remote_tray_labels.remove(id);
         self.tray.remove_remote_icon(id);
     }
 
@@ -1248,6 +1324,76 @@ impl SeamApp {
         self.manager_menu_dirty = false;
     }
 
+    fn poll_notification_clicks(&mut self) {
+        while let Ok(app_name) = self.notif_click_rx.try_recv() {
+            tracing::info!("desktop notification clicked for app '{app_name}'");
+            let needle = app_name.trim().to_lowercase();
+            let mut matched_wins: Vec<u32> = self
+                .meta_by_remote
+                .values()
+                .filter(|m| m.kind == WindowKind::Toplevel)
+                .filter(|m| {
+                    if needle.is_empty() {
+                        return false;
+                    }
+                    let app = m.app_id.trim().to_lowercase();
+                    let title = m.title.trim().to_lowercase();
+                    (!app.is_empty() && (needle.contains(&app) || app.contains(&needle)))
+                        || (!title.is_empty()
+                            && (needle.contains(&title) || title.contains(&needle)))
+                })
+                .map(|m| m.win_id)
+                .collect();
+            // 1. Prefer open toplevels matching `app_name`.
+            if !matched_wins.is_empty() {
+                matched_wins.sort_unstable();
+                for wid in matched_wins {
+                    self.bring_window_to_front(wid);
+                }
+                continue;
+            }
+            // 2. Next, check remote tray icons matching `app_name` (e.g. an app minimized
+            //    or closed to the tray while another unrelated app has an open window).
+            let matched_tray = self
+                .remote_tray_labels
+                .iter()
+                .find(|(id, (title, tooltip))| {
+                    if needle.is_empty() {
+                        return false;
+                    }
+                    let id_l = id.to_lowercase();
+                    let t_l = title.trim().to_lowercase();
+                    let tip_l = tooltip.trim().to_lowercase();
+                    (!t_l.is_empty() && (needle.contains(&t_l) || t_l.contains(&needle)))
+                        || (!tip_l.is_empty()
+                            && (needle.contains(&tip_l) || tip_l.contains(&needle)))
+                        || id_l.contains(&needle)
+                })
+                .map(|(id, _)| id.clone());
+            if let Some(id) = matched_tray {
+                tracing::info!("notification click -> C2S::TrayActivate '{id}'");
+                self.conn.send_reliable(C2S::TrayActivate { id, x: 0, y: 0 });
+                continue;
+            }
+            // 3. Fallback when neither name matched: if there is a single open toplevel
+            //    or a single remote tray icon in the session, wake it.
+            let all_toplevels: Vec<u32> = self
+                .meta_by_remote
+                .values()
+                .filter(|m| m.kind == WindowKind::Toplevel)
+                .map(|m| m.win_id)
+                .collect();
+            if all_toplevels.len() == 1 {
+                self.bring_window_to_front(all_toplevels[0]);
+            } else if self.remote_tray_labels.len() == 1 {
+                if let Some(id) = self.remote_tray_labels.keys().next().cloned() {
+                    tracing::info!("notification click fallback -> C2S::TrayActivate '{id}'");
+                    self.conn.send_reliable(C2S::TrayActivate { id, x: 0, y: 0 });
+                }
+            }
+        }
+    }
+
     fn poll_tray_commands(&mut self, event_loop: &ActiveEventLoop) {
         for cmd in self.tray.poll_commands() {
             match cmd {
@@ -1258,16 +1404,13 @@ impl SeamApp {
                         x: 0,
                         y: 0,
                     });
-                    if let Some((&win_id, _)) = self
-                        .meta_by_remote
-                        .iter()
-                        .find(|(_, m)| m.kind == WindowKind::Toplevel)
-                    {
-                        if let Some(win) = self.windows_by_remote.get(&win_id) {
-                            win.set_minimized(false);
-                            win.focus_window();
-                        }
-                    }
+                }
+                TrayCommand::RemoteTrayMenuClick { id, item_id } => {
+                    tracing::info!(
+                        "tray menu click -> C2S::TrayMenuClick '{id}' item_id={item_id}"
+                    );
+                    self.conn
+                        .send_reliable(C2S::TrayMenuClick { id, item_id });
                 }
                 TrayCommand::ManagerAction(action) => match action {
                     ManagerMenuAction::ToggleAppVisible(win_ids) => {
@@ -1412,6 +1555,7 @@ impl ApplicationHandler for SeamApp {
         self.ensure_manager_tray();
         self.drain_network(event_loop);
         self.poll_tray_commands(event_loop);
+        self.poll_notification_clicks();
         self.refresh_manager_menu_if_dirty();
         if let Some(deadline) = self.empty_exit_at {
             if Instant::now() >= deadline {
@@ -1916,33 +2060,211 @@ fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     Some((w, h, rgba))
 }
 
-fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
+/// Compute a centered (with gentle cascade) initial physical position on a monitor
+/// for a toplevel window that did not provide explicit desktop coordinates (`(0, 0)`).
+fn compute_centered_toplevel_position(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    win_w: u32,
+    win_h: u32,
+    mon_scale: f64,
+    existing_toplevels: usize,
+) -> (i32, i32) {
+    let mw = mon_w as i64;
+    let mh = mon_h as i64;
+    let ww = win_w as i64;
+    let wh = win_h as i64;
+    let base_x = mon_x as i64 + ((mw - ww) / 2).max(0);
+    let base_y = mon_y as i64 + ((mh - wh) / 2).max(0);
+    let step = (32.0 * mon_scale.max(0.5)).round() as i64;
+    let cascade = (existing_toplevels % 6) as i64 * step;
+    let max_x = (mon_x as i64 + mw - ww).max(mon_x as i64);
+    let max_y = (mon_y as i64 + mh - wh).max(mon_y as i64);
+    let x = (base_x + cascade).clamp(mon_x as i64, max_x) as i32;
+    let y = (base_y + cascade).clamp(mon_y as i64, max_y) as i32;
+    (x, y)
+}
+
+/// Encode `text` into a NUL-terminated fixed-size UTF-16 buffer without splitting
+/// surrogate pairs.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
+    dst.fill(0);
+    if N <= 1 {
+        return;
+    }
+    let mut pos = 0;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if pos + len >= N {
+            break;
+        }
+        ch.encode_utf16(&mut dst[pos..pos + len]);
+        pos += len;
+    }
+}
+
+fn show_desktop_notification(
+    app_name: &str,
+    summary: &str,
+    body: &str,
+    click_tx: std::sync::mpsc::Sender<String>,
+) {
     #[cfg(target_os = "windows")]
     {
-        let title = if app_name.is_empty() {
-            summary.to_string()
-        } else {
-            format!("{app_name} · {summary}")
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::OnceLock;
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+            NIM_DELETE, NOTIFYICONDATAW,
         };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            GetWindowLongPtrW, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetTimer,
+            SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, IDI_APPLICATION, MSG,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_NCDESTROY, WM_TIMER, WNDCLASSW,
+        };
+
+        const WM_NOTIF_CALLBACK: u32 = WM_APP + 1;
+        const NIN_BALLOONHIDE: isize = 0x0403;
+        const NIN_BALLOONTIMEOUT: isize = 0x0404;
+        const NIN_BALLOONUSERCLICK: isize = 0x0405;
+        const NOTIF_TIMER_ID: usize = 1;
+
+        struct NotifState {
+            click_tx: std::sync::mpsc::Sender<String>,
+            app_name: String,
+        }
+
+        unsafe extern "system" fn notif_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_NOTIF_CALLBACK => {
+                    if lparam.0 == NIN_BALLOONUSERCLICK {
+                        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const NotifState;
+                        if !ptr.is_null() {
+                            let st = unsafe { &*ptr };
+                            let _ = st.click_tx.send(st.app_name.clone());
+                        }
+                        unsafe { PostQuitMessage(0) };
+                        return LRESULT(0);
+                    }
+                    if lparam.0 == NIN_BALLOONTIMEOUT || lparam.0 == NIN_BALLOONHIDE {
+                        unsafe { PostQuitMessage(0) };
+                        return LRESULT(0);
+                    }
+                }
+                WM_TIMER => {
+                    unsafe { PostQuitMessage(0) };
+                    return LRESULT(0);
+                }
+                WM_NCDESTROY => {
+                    let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut NotifState;
+                    if !ptr.is_null() {
+                        drop(unsafe { Box::from_raw(ptr) });
+                    }
+                }
+                _ => {}
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        static NEXT_NOTIFY_ID: AtomicU32 = AtomicU32::new(0x574C_0001);
+        static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+
         let clean = |s: &str| s.replace(['\r', '\n'], " ");
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
-             $n = New-Object System.Windows.Forms.NotifyIcon; \
-             $n.Icon = [System.Drawing.SystemIcons]::Information; \
-             $n.Visible = $true; \
-             $n.ShowBalloonTip(5000, $env:WLCAST_NOTIFY_TITLE, $env:WLCAST_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info); \
-             Start-Sleep -Seconds 6; $n.Dispose()";
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
-            .env("WLCAST_NOTIFY_TITLE", clean(&title))
-            .env("WLCAST_NOTIFY_BODY", clean(body))
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        let title = if app_name.is_empty() {
+            clean(summary)
+        } else if summary.is_empty() {
+            clean(app_name)
+        } else {
+            clean(&format!("{app_name} · {summary}"))
+        };
+        let mut msg = clean(body);
+        if msg.trim().is_empty() {
+            msg = if title.is_empty() {
+                "Notification".to_string()
+            } else {
+                title.clone()
+            };
+        }
+        let tip = if app_name.is_empty() {
+            "wlcast".to_string()
+        } else {
+            clean(app_name)
+        };
+        let clicked_app = app_name.to_string();
+        let uid = NEXT_NOTIFY_ID.fetch_add(1, Ordering::Relaxed);
+
+        // Display the notification natively via Win32 `Shell_NotifyIconW` with a message
+        // loop so Windows attributes the toast to `wlcast` and clicking it wakes the app.
+        std::thread::spawn(move || unsafe {
+            CLASS_REGISTERED.get_or_init(|| {
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(notif_wnd_proc),
+                    lpszClassName: w!("wlcast_notif_wnd"),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+            });
+            let Ok(hwnd) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("wlcast_notif_wnd"),
+                w!("wlcast"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            ) else {
+                return;
+            };
+            let state_ptr = Box::into_raw(Box::new(NotifState {
+                click_tx,
+                app_name: clicked_app,
+            }));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: uid,
+                uFlags: NIF_INFO | NIF_TIP | NIF_ICON | NIF_MESSAGE,
+                uCallbackMessage: WM_NOTIF_CALLBACK,
+                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                dwInfoFlags: NIIF_INFO,
+                ..Default::default()
+            };
+            write_utf16_fixed(&mut nid.szTip, &tip);
+            write_utf16_fixed(&mut nid.szInfoTitle, &title);
+            write_utf16_fixed(&mut nid.szInfo, &msg);
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                let _ = SetTimer(Some(hwnd), NOTIF_TIMER_ID, 15_000, None);
+                let mut win_msg = MSG::default();
+                while GetMessageW(&mut win_msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&win_msg);
+                    DispatchMessageW(&win_msg);
+                }
+                let _ = KillTimer(Some(hwnd), NOTIF_TIMER_ID);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            let _ = DestroyWindow(hwnd);
+        });
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = click_tx;
     #[cfg(target_os = "macos")]
     {
         let title = if app_name.is_empty() {
@@ -2479,6 +2801,40 @@ mod tests {
         assert!(should_open_remotely("https://git.corp.internal/pr", &rules));
         assert!(should_open_remotely("https://sso.example.org/login", &rules));
         assert!(!should_open_remotely("https://github.com/stkevintan/seam", &rules));
+    }
+
+    #[test]
+    fn centered_toplevel_position_centers_and_cascades_within_monitor() {
+        // First window on a 2560x1440 monitor at (0, 0) with 1.5x scale: centered.
+        assert_eq!(
+            compute_centered_toplevel_position(0, 0, 2560, 1440, 630, 855, 1.5, 0),
+            (965, 292)
+        );
+        // Second window cascades by 32 * 1.5 = 48 px.
+        assert_eq!(
+            compute_centered_toplevel_position(0, 0, 2560, 1440, 630, 855, 1.5, 1),
+            (1013, 340)
+        );
+        // Secondary monitor with non-zero origin and window larger than monitor clamps to origin.
+        assert_eq!(
+            compute_centered_toplevel_position(1920, 100, 800, 600, 1000, 700, 1.0, 2),
+            (1920, 100)
+        );
+    }
+
+    #[test]
+    fn write_utf16_fixed_truncates_safely_without_splitting_surrogates() {
+        let mut buf = [0u16; 4];
+        // "A😀B" -> 'A' (1 unit) + '😀' (2 units) = 3 units + NUL fits in 4.
+        write_utf16_fixed(&mut buf, "A😀B");
+        assert_eq!(buf[3], 0);
+        assert_eq!(String::from_utf16(&buf[..3]).unwrap(), "A😀");
+
+        // "AB😀" -> 'A' + 'B' = 2 units; '😀' needs 2 units which would leave no room for NUL.
+        write_utf16_fixed(&mut buf, "AB😀");
+        assert_eq!(buf[2], 0);
+        assert_eq!(buf[3], 0);
+        assert_eq!(String::from_utf16(&buf[..2]).unwrap(), "AB");
     }
 }
 
