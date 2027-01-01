@@ -564,6 +564,10 @@ mod linux_gui_e2e {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
+        if let Some(child) = guard.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let err = guard.take_stderr_string();
         panic!("weston socket {} did not appear\n--- weston stderr ---\n{err}", sock_path.display());
     }
@@ -709,20 +713,74 @@ mod linux_gui_e2e {
         let saw_commit_t = saw_commit_after_attach.clone();
         let recent_logs_t = recent_logs.clone();
         let log_reader = std::thread::spawn(move || {
+            use std::collections::{HashMap, HashSet};
             let reader = BufReader::new(stderr);
+            // Map xdg_surface@X -> wl_surface@S, and xdg_toplevel@T -> wl_surface@S,
+            // so we only count attach+commit on the actual toplevel window surface
+            // (never CSD decoration subsurfaces or cursor surfaces).
+            let mut xdg_to_surface: HashMap<String, String> = HashMap::new();
+            let mut toplevel_to_surface: HashMap<String, String> = HashMap::new();
+            let mut target_surface: Option<String> = None;
+            let mut attached_surfaces: HashSet<String> = HashSet::new();
+            let mut committed_after_attach: HashSet<String> = HashSet::new();
+
+            let extract_token = |s: &str, prefix: &str| -> Option<String> {
+                let start = s.find(prefix)?;
+                let rest = &s[start..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '@')
+                    .unwrap_or(rest.len());
+                Some(rest[..end].to_string())
+            };
+
             for line in reader.lines().map_while(Result::ok) {
-                if line.contains("xdg_toplevel@") && line.contains("set_title(\"Wlcast Wayland E2E\")")
+                if line.contains(".get_xdg_surface(") {
+                    if let (Some(xdg_s), Some(wl_s)) = (
+                        extract_token(&line, "xdg_surface@"),
+                        extract_token(&line, "wl_surface@"),
+                    ) {
+                        xdg_to_surface.insert(xdg_s, wl_s);
+                    }
+                } else if line.contains(".get_toplevel(") {
+                    if let (Some(xdg_s), Some(tl)) = (
+                        extract_token(&line, "xdg_surface@"),
+                        extract_token(&line, "xdg_toplevel@"),
+                    ) {
+                        if let Some(wl_s) = xdg_to_surface.get(&xdg_s) {
+                            toplevel_to_surface.insert(tl, wl_s.clone());
+                        }
+                    }
+                } else if line.contains("xdg_toplevel@")
+                    && line.contains("set_title(\"Wlcast Wayland E2E\")")
                 {
-                    saw_title_t.store(true, Ordering::SeqCst);
-                }
-                if line.contains("wl_surface@") && line.contains(".attach(wl_buffer@") {
-                    saw_attach_t.store(true, Ordering::SeqCst);
-                }
-                if saw_attach_t.load(Ordering::SeqCst)
-                    && line.contains("wl_surface@")
-                    && line.contains(".commit()")
-                {
-                    saw_commit_t.store(true, Ordering::SeqCst);
+                    if let Some(tl) = extract_token(&line, "xdg_toplevel@") {
+                        if let Some(wl_s) = toplevel_to_surface.get(&tl) {
+                            target_surface = Some(wl_s.clone());
+                            saw_title_t.store(true, Ordering::SeqCst);
+                            if attached_surfaces.contains(wl_s) {
+                                saw_attach_t.store(true, Ordering::SeqCst);
+                            }
+                            if committed_after_attach.contains(wl_s) {
+                                saw_commit_t.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                } else if line.contains(".attach(wl_buffer@") {
+                    if let Some(wl_s) = extract_token(&line, "wl_surface@") {
+                        attached_surfaces.insert(wl_s.clone());
+                        if target_surface.as_deref() == Some(wl_s.as_str()) {
+                            saw_attach_t.store(true, Ordering::SeqCst);
+                        }
+                    }
+                } else if line.contains(".commit()") {
+                    if let Some(wl_s) = extract_token(&line, "wl_surface@") {
+                        if attached_surfaces.contains(&wl_s) {
+                            committed_after_attach.insert(wl_s.clone());
+                            if target_surface.as_deref() == Some(wl_s.as_str()) {
+                                saw_commit_t.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
                 }
                 if let Ok(mut buf) = recent_logs_t.lock() {
                     if buf.len() >= 120 {
