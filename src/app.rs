@@ -1399,11 +1399,32 @@ impl SeamApp {
             match cmd {
                 TrayCommand::ActivateRemoteTray(remote_tray_id) => {
                     tracing::info!("tray left-click -> C2S::TrayActivate '{remote_tray_id}'");
+                    let tray_label = self.remote_tray_labels.get(&remote_tray_id).cloned();
+                    let minimized_windows: HashSet<u32> = self
+                        .windows_by_remote
+                        .iter()
+                        .filter_map(|(&wid, w)| (w.is_minimized() == Some(true)).then_some(wid))
+                        .collect();
+                    let to_restore = tray_restore_target_wins(
+                        &remote_tray_id,
+                        tray_label.as_ref().map(|(t, tip)| (t.as_str(), tip.as_str())),
+                        &self.meta_by_remote,
+                        &self.hidden_windows,
+                        &minimized_windows,
+                        self.remote_tray_labels.len(),
+                    );
                     self.conn.send_reliable(C2S::TrayActivate {
                         id: remote_tray_id,
                         x: 0,
                         y: 0,
                     });
+                    // If a matching local toplevel is currently hidden or minimized on the host
+                    // OS, restore it immediately (Wayland apps have no direct way to unminimize
+                    // a remote client window when Activate(0, 0) fires). Leave already-visible
+                    // windows untouched so apps that toggle-hide on tray click still work.
+                    for wid in to_restore {
+                        self.bring_window_to_front(wid);
+                    }
                 }
                 TrayCommand::RemoteTrayMenuClick { id, item_id } => {
                     tracing::info!(
@@ -1577,7 +1598,7 @@ impl ApplicationHandler for SeamApp {
 
     fn window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        _event_loop: &ActiveEventLoop,
         window_id: WindowId,
         event: WindowEvent,
     ) {
@@ -1586,27 +1607,13 @@ impl ApplicationHandler for SeamApp {
         };
         match event {
             WindowEvent::CloseRequested => {
-                self.conn.send(C2S::WindowClose { win_id: remote_id });
-                self.hidden_windows.remove(&remote_id);
-                let was_toplevel = self
-                    .meta_by_remote
-                    .remove(&remote_id)
-                    .is_some_and(|m| !is_transient_kind(m.kind));
-                if let Some(win) = self.windows_by_remote.remove(&remote_id) {
-                    self.remote_by_winit.remove(&win.id());
-                    self.renderer.remove_window(remote_id);
-                }
-                if was_toplevel {
-                    self.mark_manager_menu_dirty();
-                }
-                if self.should_auto_exit_when_empty()
-                    && self.windows_by_remote.is_empty()
-                    && !self.has_local_tray_icons()
-                {
-                    event_loop.exit();
-                } else {
-                    self.update_empty_exit_deadline();
-                }
+                // Forward close to the remote app and wait for S2C::WindowDestroy
+                // to tear down the local window (matching ManagerMenuAction::CloseApp
+                // and standard X11/Wayland WM semantics). Optimistically destroying the
+                // local winit window here permanently loses windows for apps that
+                // intercept close (save prompts, close-to-tray keeping the surface alive).
+                self.conn
+                    .send_reliable(C2S::WindowClose { win_id: remote_id });
             }
             WindowEvent::Resized(size) => {
                 self.renderer.resize_window(remote_id, size.width, size.height);
@@ -2836,5 +2843,137 @@ mod tests {
         assert_eq!(buf[3], 0);
         assert_eq!(String::from_utf16(&buf[..2]).unwrap(), "AB");
     }
+
+    fn test_meta(win_id: u32, title: &str, app_id: &str) -> WindowMeta {
+        WindowMeta {
+            win_id,
+            kind: WindowKind::Toplevel,
+            parent_id: None,
+            rel_x: 0,
+            rel_y: 0,
+            w: 800,
+            h: 600,
+            scale: 1.0,
+            title: title.into(),
+            app_id: app_id.into(),
+            accept_focus: true,
+            input_region: None,
+            decorated: true,
+        }
+    }
+
+    #[test]
+    fn tray_restore_scopes_to_clicked_app_in_multi_app_session() {
+        let mut metas = HashMap::new();
+        metas.insert(1, test_meta(1, "微信", "wechat"));
+        metas.insert(2, test_meta(2, "Firefox", "firefox"));
+        let hidden = HashSet::from([1, 2]);
+        let minimized = HashSet::new();
+
+        // Clicking WeChat tray restores only WeChat (win 1), leaving Firefox (win 2) hidden.
+        assert_eq!(
+            tray_restore_target_wins(
+                ":1.42/StatusNotifierItem",
+                Some(("WeChat", "微信")),
+                &metas,
+                &hidden,
+                &minimized,
+                2,
+            ),
+            vec![1]
+        );
+
+        // When App A (WeChat) is closed-to-tray (no local window), clicking WeChat tray
+        // must NOT restore unrelated App B (Firefox).
+        metas.remove(&1);
+        let hidden_only_b = HashSet::from([2]);
+        assert_eq!(
+            tray_restore_target_wins(
+                ":1.42/StatusNotifierItem",
+                Some(("WeChat", "微信")),
+                &metas,
+                &hidden_only_b,
+                &minimized,
+                2,
+            ),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn tray_restore_falls_back_in_single_app_session_with_mismatched_label() {
+        let mut metas = HashMap::new();
+        metas.insert(10, test_meta(10, "Main Window", "custom-app"));
+        let hidden = HashSet::new();
+        let minimized = HashSet::from([10]);
+
+        // Single tray + single app group falls back even when tray label does not match window metadata.
+        assert_eq!(
+            tray_restore_target_wins(
+                ":1.99/StatusNotifierItem",
+                Some(("StatusIcon", "")),
+                &metas,
+                &hidden,
+                &minimized,
+                1,
+            ),
+            vec![10]
+        );
+    }
+}
+
+/// Computes which hidden/minimized non-transient local windows should be restored
+/// when the user left-clicks `remote_tray_id`.
+fn tray_restore_target_wins(
+    remote_tray_id: &str,
+    tray_label: Option<(&str, &str)>,
+    metas: &HashMap<u32, WindowMeta>,
+    hidden_windows: &HashSet<u32>,
+    minimized_windows: &HashSet<u32>,
+    remote_tray_count: usize,
+) -> Vec<u32> {
+    let mut needles: Vec<String> = Vec::new();
+    if let Some((title, tooltip)) = tray_label {
+        for raw in [title, tooltip] {
+            let s = raw.trim().to_lowercase();
+            if !s.is_empty() {
+                needles.push(s);
+            }
+        }
+    }
+    let id_l = remote_tray_id.trim().to_lowercase();
+    if !id_l.is_empty() {
+        needles.push(id_l);
+    }
+
+    let is_restorable = |wid: u32| hidden_windows.contains(&wid) || minimized_windows.contains(&wid);
+
+    let mut matched: Vec<u32> = metas
+        .values()
+        .filter(|m| !is_transient_kind(m.kind) && is_restorable(m.win_id))
+        .filter(|m| {
+            let app = m.app_id.trim().to_lowercase();
+            let title = m.title.trim().to_lowercase();
+            needles.iter().any(|needle| {
+                (!app.is_empty() && (needle.contains(&app) || app.contains(needle)))
+                    || (!title.is_empty() && (needle.contains(&title) || title.contains(needle)))
+            })
+        })
+        .map(|m| m.win_id)
+        .collect();
+
+    if matched.is_empty()
+        && remote_tray_count <= 1
+        && group_running_apps(metas, hidden_windows).len() == 1
+    {
+        matched = metas
+            .values()
+            .filter(|m| !is_transient_kind(m.kind) && is_restorable(m.win_id))
+            .map(|m| m.win_id)
+            .collect();
+    }
+
+    matched.sort_unstable();
+    matched
 }
 
